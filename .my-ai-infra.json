@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "tools": [
+    "codex"
+  ],
+  "skills": [
+    "my-create-feature",
+    "my-create-prd",
+    "my-create-design",
+    "my-review-design",
+    "my-create-test-plan",
+    "my-implement-code",
+    "my-review-code",
+    "my-render-design-html",
+    "my-ai-infra",
+    "my-analyze-debt",
+    "my-auto-design",
+    "my-auto-feature",
+    "my-create-memory",
+    "my-create-worktree",
+    "my-init-repo-memory",
+    "my-review-ux",
+    "my-simple-feature"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "generatedBy": "my-render-design-html",
+  "mode": "detected",
+  "brandName": "Tick Stock Panel",
+  "logoPath": "frontend/public/favicon.svg",
+  "defaultLayout": "sidebar",
+  "sources": [
+    "frontend/src/index.css",
+    "frontend/public/favicon.svg"
+  ]
+}

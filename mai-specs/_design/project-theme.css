@@ -1,0 +1,33 @@
+/* Detected from frontend/src/index.css (Tick Stock Panel) */
+:root,
+[data-theme="light"] {
+  --doc-brand: #3b82f6;
+  --doc-brand-strong: #2563eb;
+  --doc-brand-soft: rgba(59, 130, 246, 0.12);
+  --doc-bg: #fafafa;
+  --doc-surface: #ffffff;
+  --doc-surface-muted: #f4f4f5;
+  --doc-text: #18181b;
+  --doc-text-secondary: #52525b;
+  --doc-border: #e4e4e7;
+  --doc-border-strong: #d4d4d8;
+  --doc-success: #12b76a;
+  --doc-danger: #f04438;
+  --doc-radius: 10px;
+  --doc-radius-sm: 6px;
+}
+
+[data-theme="dark"] {
+  --doc-brand: #3b82f6;
+  --doc-brand-strong: #60a5fa;
+  --doc-brand-soft: rgba(59, 130, 246, 0.18);
+  --doc-bg: #0a0a0b;
+  --doc-surface: #18181b;
+  --doc-surface-muted: #212126;
+  --doc-text: #fafafa;
+  --doc-text-secondary: #c4c4cb;
+  --doc-border: #353539;
+  --doc-border-strong: #4a4a52;
+  --doc-success: #12b76a;
+  --doc-danger: #f04438;
+}
