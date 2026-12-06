@@ -841,6 +841,122 @@ def clear_plugin_key(name: str) -> dict:
     }
 
 
+class PluginCredentialsIn(BaseModel):
+    plugin: str
+    values: dict[str, str] = Field(default_factory=dict)
+
+
+@router.post("/plugin-credentials", dependencies=_MANAGE)
+def save_plugin_credentials(req: PluginCredentialsIn) -> dict:
+    """保存多字段凭据插件配置（先探后存；探测失败不落盘，刷新失败回滚）。"""
+    from contextlib import nullcontext
+
+    from app.data_providers import custom as custom_sources
+    from app.data_providers.custom import packages
+
+    name = req.plugin.strip().lower()
+    manifest = custom_sources.plugin_manifest(name)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"插件 '{name}' 不存在")
+    schema = manifest.get("credentials") or []
+    if not isinstance(schema, list) or not schema:
+        raise HTTPException(status_code=400, detail=f"插件 '{name}' 未声明多字段凭据 Schema")
+
+    allowed_keys = {str(f["key"]).strip(): f for f in schema if isinstance(f, dict) and f.get("key")}
+    cleaned: dict[str, str] = {}
+    for key, field_def in allowed_keys.items():
+        val = str(req.values.get(key) or "").strip()
+        if not val and bool(field_def.get("required", True)):
+            label = str(field_def.get("label") or key)
+            return {"ok": False, "reason": "invalid", "error": f"{label}不能为空"}
+        if val:
+            cleaned[key] = val
+
+    external = packages.read_state(name) is not None
+    with packages.mutation() if external else nullcontext():
+        ok, message = custom_sources.probe_plugin_credentials(name, cleaned)
+        if not ok:
+            return {
+                "ok": False,
+                "reason": "probe_failed" if ok is None else "invalid",
+                "error": message,
+            }
+        existing_secrets = secrets_store.load()
+        previous = {k: existing_secrets.get(k) for k in allowed_keys}
+        secrets_store.save(cleaned)
+        try:
+            if external:
+                custom_sources.refresh_plugin(name, strict=True)
+            else:
+                custom_sources.refresh_plugin(name)
+        except Exception:  # noqa: BLE001
+            for k, old_v in previous.items():
+                if old_v is None:
+                    secrets_store.clear(k)
+                else:
+                    secrets_store.save({k: old_v})
+            return {"ok": False, "error": "插件初始化失败，已保留原配置"}
+
+    status = next((p for p in custom_sources.list_plugins() if p["name"] == name), None)
+    return {
+        "ok": True,
+        "probe_message": message if message and message != "ok" else None,
+        "plugin_available": bool(status and status.get("available")),
+        "plugin": status,
+    }
+
+
+@router.delete("/plugin-credentials/{name}", dependencies=_MANAGE)
+def clear_plugin_credentials(name: str) -> dict:
+    """清除插件在 secrets.json 中保存的多字段凭据（不影响 .env）。"""
+    import os
+
+    from app.data_providers import custom as custom_sources
+
+    norm_name = name.strip().lower()
+    manifest = custom_sources.plugin_manifest(norm_name)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"插件 '{norm_name}' 不存在")
+    schema = manifest.get("credentials") or []
+    if not isinstance(schema, list) or not schema:
+        raise HTTPException(status_code=400, detail=f"插件 '{norm_name}' 未声明多字段凭据 Schema")
+
+    env_still_active = False
+    for f in schema:
+        if isinstance(f, dict) and f.get("key"):
+            secrets_store.clear(str(f["key"]).strip())
+            env_name = str(f.get("env") or "").strip()
+            if env_name and os.environ.get(env_name, "").strip():
+                env_still_active = True
+
+    custom_sources.refresh_plugin(norm_name)
+    status = next((p for p in custom_sources.list_plugins() if p["name"] == norm_name), None)
+    return {
+        "ok": True,
+        "env_still_active": env_still_active,
+        "plugin_available": bool(status and status.get("available")),
+        "plugin": status,
+    }
+
+
+@router.post("/plugins/{name}/check", dependencies=_MANAGE)
+def check_plugin_availability(name: str) -> dict:
+    """重新检测指定内置/外部插件依赖与可用性（如 AkShare「检测可用性」）。"""
+    from app.data_providers import custom as custom_sources
+
+    norm_name = name.strip().lower()
+    manifest = custom_sources.plugin_manifest(norm_name)
+    if manifest is None:
+        raise HTTPException(status_code=404, detail=f"插件 '{norm_name}' 不存在")
+    custom_sources.refresh_plugin(norm_name)
+    status = next((p for p in custom_sources.list_plugins() if p["name"] == norm_name), None)
+    return {
+        "ok": True,
+        "plugin_available": bool(status and status.get("available")),
+        "plugin": status,
+    }
+
+
 @router.post("/data-sources/reload", dependencies=_MANAGE)
 def reload_data_sources() -> dict:
     """重新加载 data_sources/*.yaml。"""

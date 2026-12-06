@@ -14,4 +14,5 @@
 
 | 需求 | 标题 | 规格 | 优先级 | 说明 |
 |---|---|---|---|---|
+| 998 | [期货三源协同（离线导入 / TqSdk 免费版 / AkShare）](998-futures-data-sources/BRIEF.md) | standard | P0 | 构建期货三源协同数据接入能力：CSV/Parquet 离线历史导入器（inspect/apply + CLI + 前端入口）、天勤免费版（TqSdk）与 AkShare 期货数据源插件、kline_sync 期货同步接线及设置页期货能力矩阵分组展示 |
 | 999 | [期货核心域模型、存储分区与能力路由](999-futures-foundation/BRIEF.md) | standard | P0 | 构建中国期货 L3 原生支持的基础设施：期货领域模型（代码归一、夜盘时段、合约规格、换月复权）、Parquet/DuckDB 期货存储分区与 4 个独立能力路由族 |

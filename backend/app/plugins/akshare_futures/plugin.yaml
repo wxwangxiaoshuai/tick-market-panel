@@ -1,0 +1,16 @@
+# AkShare 期货 — 免账号中国期货免费日K与合约维表数据源插件
+# 仅需后端 Python 环境安装 akshare 包，无需账号密码。
+
+name: akshare_futures
+display_name: "AkShare 期货"
+runtime: python
+entry: app.plugins.akshare_futures.provider:AkShareFuturesProvider
+check: app.plugins.akshare_futures.provider:availability
+datasets: [futures_daily, futures_instruments]
+description: "免账号免费中国期货日K与基础合约维表数据源。提供交割合约日K、主连日K、结算价、持仓量与基础维表补齐。"
+install_hint: "未检测到 akshare 依赖。请在后端环境安装 akshare 后刷新状态。"
+homepage: "https://akshare.akfamily.xyz/"
+homepage_label: "AkShare 文档"
+usage_notes:
+  - "不提供盘中实时快照与高频分钟K；选定 AkShare 拉取日K失败时直接报错，不自动切换至其他源。"
+  - "主连日K（888）与交割合约日K均支持；加权指数（999）不受上游接口支持，将明确报错拦截。"

@@ -1874,3 +1874,201 @@ def reload_minute_day(
         "minute_rows": added + updated, "minute_added": added, "minute_updated": updated,
         "minute_received": received, "minute_missing": missing,
     }
+
+
+# ---------------------------------------------------------------------------
+# China Futures Sync Branch (F2: strict capability routing, zero cross-source fallback)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_futures_provider(cap_id: str) -> tuple[str, object]:
+    """Resolve active China futures provider; fail-closed without any cross-source fallback."""
+    from app.data_providers import custom as custom_sources
+    from app.data_providers.capabilities import capability_gate
+
+    usable, gate_label = capability_gate(cap_id)
+    getter_map = {
+        "futures_instruments": preferences.get_futures_instruments_provider,
+        "futures_daily": preferences.get_futures_daily_provider,
+        "futures_minute": preferences.get_futures_minute_provider,
+    }
+    if cap_id not in getter_map:
+        raise ValueError(f"Unsupported futures sync capability: {cap_id!r}")
+    provider_name = getter_map[cap_id]()
+    if not usable or not provider_name:
+        logger.warning("期货同步不可用: %s", gate_label)
+        raise DailySourceUnavailableError(f"{gate_label}，请在「设置 → 数据源」配置可用提供方")
+    if not custom_sources.provider_has_dataset(provider_name, cap_id):
+        logger.warning("期货同步源 %s 未声明 %s 能力（禁止跨源回退）", provider_name, cap_id)
+        raise DailySourceUnavailableError(f"数据源 {provider_name} 未提供 {cap_id} 能力")
+    return provider_name, custom_sources.get_provider(provider_name)
+
+
+def _resolve_futures_target_symbols(
+    repo: KlineRepository,
+    symbols: list[str] | None,
+    *,
+    include_expired: bool = False,
+) -> list[str]:
+    if symbols:
+        return [s.strip() for s in symbols if s and s.strip()]
+    inst = repo.get_futures_instruments()
+    if not include_expired and not inst.is_empty():
+        today = cn_today()
+        inst = inst.filter(pl.col("expire_date").is_null() | (pl.col("expire_date") >= today))
+    target_symbols = inst["symbol"].to_list() if not inst.is_empty() else []
+    if not target_symbols:
+        raise ValueError("本地尚无可用期货合约维表，请先同步期货合约维表或指定合约列表")
+    return target_symbols
+
+
+def sync_futures_instruments(
+    repo: KlineRepository,
+    *,
+    symbols: list[str] | None = None,
+) -> dict:
+    provider_name, provider = _resolve_futures_provider("futures_instruments")
+    logger.info("期货合约维表同步开始: provider=%s", provider_name)
+    df = provider.get_futures_instruments(symbols=symbols)  # type: ignore[attr-defined]
+    if df is None or df.is_empty():
+        raise ProviderRequestError(f"数据源 {provider_name} 返回空期货合约维表（不自动切换其他源）")
+    repo.save_futures_instruments(df)
+    return {
+        "sync_type": "instruments",
+        "provider": provider_name,
+        "symbols_requested": len(symbols) if symbols else df.height,
+        "symbols_succeeded": df["symbol"].n_unique(),
+        "rows_written": df.height,
+        "inserted": df.height,
+        "overwritten": 0,
+        "skipped": 0,
+        "warnings": [],
+    }
+
+
+def sync_futures_daily(
+    repo: KlineRepository,
+    *,
+    symbols: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    include_expired: bool = False,
+) -> dict:
+    provider_name, provider = _resolve_futures_provider("futures_daily")
+    target_symbols = _resolve_futures_target_symbols(
+        repo, symbols, include_expired=include_expired
+    )
+    logger.info("期货日K同步开始: provider=%s symbols=%d", provider_name, len(target_symbols))
+    df = provider.get_futures_daily(target_symbols, start_date=start_date, end_date=end_date)  # type: ignore[attr-defined]
+    if df is None or df.is_empty():
+        raise ProviderRequestError(f"数据源 {provider_name} 返回空期货日K数据（不自动切换其他源）")
+    stats = repo.upsert_futures_daily(df, conflict_policy="overwrite")
+    return {
+        "sync_type": "daily",
+        "provider": provider_name,
+        "symbols_requested": len(target_symbols),
+        "symbols_succeeded": df["symbol"].n_unique(),
+        "rows_written": stats.written,
+        "inserted": stats.inserted,
+        "overwritten": stats.overwritten,
+        "skipped": stats.skipped,
+        "warnings": [],
+    }
+
+
+def sync_futures_minute(
+    repo: KlineRepository,
+    *,
+    symbols: list[str] | None = None,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    period: str = "1m",
+    include_expired: bool = False,
+) -> dict:
+    provider_name, provider = _resolve_futures_provider("futures_minute")
+    target_symbols = _resolve_futures_target_symbols(
+        repo, symbols, include_expired=include_expired
+    )
+    # When syncing by trading_date range, expand upstream wall-clock start_dt back 4 days
+    # so Friday night sessions (21:00–23:00 belonging to Monday trading_date) are not dropped.
+    fetch_start_dt = (
+        start_dt
+        if start_dt is not None
+        else (
+            datetime.combine(start_date - timedelta(days=4), clock_time.min)
+            if start_date is not None
+            else None
+        )
+    )
+    fetch_end_dt = (
+        end_dt
+        if end_dt is not None
+        else (datetime.combine(end_date, clock_time.max) if end_date is not None else None)
+    )
+    logger.info(
+        "期货分钟K同步开始: provider=%s period=%s symbols=%d",
+        provider_name,
+        period,
+        len(target_symbols),
+    )
+    df = provider.get_futures_minute(  # type: ignore[attr-defined]
+        target_symbols, start_dt=fetch_start_dt, end_dt=fetch_end_dt, period=period
+    )
+    if df is not None and not df.is_empty():
+        if start_date is not None:
+            df = df.filter(pl.col("trading_date") >= start_date)
+        if end_date is not None:
+            df = df.filter(pl.col("trading_date") <= end_date)
+    if df is None or df.is_empty():
+        raise ProviderRequestError(
+            f"数据源 {provider_name} 返回空期货 {period} 分钟K数据（不自动切换其他源）"
+        )
+    stats = repo.upsert_futures_minute(df, period=period, conflict_policy="overwrite")
+    return {
+        "sync_type": "minute",
+        "provider": provider_name,
+        "period": period,
+        "symbols_requested": len(target_symbols),
+        "symbols_succeeded": df["symbol"].n_unique(),
+        "rows_written": stats.written,
+        "inserted": stats.inserted,
+        "overwritten": stats.overwritten,
+        "skipped": stats.skipped,
+        "warnings": [],
+    }
+
+
+def sync_futures(
+    repo: KlineRepository,
+    *,
+    sync_type: str,
+    symbols: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    period: str = "1m",
+    include_expired: bool = False,
+) -> dict:
+    """Unified China futures sync dispatcher (``instruments`` / ``daily`` / ``minute``)."""
+    kind = (sync_type or "").strip().lower()
+    if kind == "instruments":
+        return sync_futures_instruments(repo, symbols=symbols)
+    if kind == "daily":
+        return sync_futures_daily(
+            repo,
+            symbols=symbols,
+            start_date=start_date,
+            end_date=end_date,
+            include_expired=include_expired,
+        )
+    if kind == "minute":
+        return sync_futures_minute(
+            repo,
+            symbols=symbols,
+            start_date=start_date,
+            end_date=end_date,
+            period=period,
+            include_expired=include_expired,
+        )
+    raise ValueError(f"Unsupported futures sync_type: {sync_type!r}")

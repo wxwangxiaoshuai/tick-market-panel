@@ -19,9 +19,12 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
+from typing import Literal
 
 import duckdb
 import polars as pl
@@ -64,13 +67,76 @@ logger = logging.getLogger(__name__)
 _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
 
+FUTURES_MINUTE_PERIODS: tuple[str, ...] = ("1m", "5m", "15m", "30m", "60m")
+ConflictPolicy = Literal["overwrite", "fill_missing"]
 
-def _parquet_view_sql(name: str, glob: str) -> str:
+
+@dataclass(frozen=True)
+class FuturesWriteStats:
+    total_rows: int
+    written: int
+    inserted: int
+    overwritten: int
+    skipped: int
+    partitions: tuple[str, ...]
+
+
+def _validate_futures_period(period: str) -> str:
+    p = (period or "1m").strip().lower()
+    if p not in FUTURES_MINUTE_PERIODS:
+        raise ValueError(f"Unsupported futures minute period: {period!r}")
+    return p
+
+
+def _merge_by_policy(
+    existing: pl.DataFrame | None,
+    incoming: pl.DataFrame,
+    *,
+    key_cols: tuple[str, ...],
+    policy: ConflictPolicy,
+) -> tuple[pl.DataFrame, int, int, int]:
+    """按主键与冲突策略合并，返回 (merged_df, inserted, overwritten, skipped)。"""
+    if policy not in ("overwrite", "fill_missing"):
+        raise ValueError(f"Unsupported conflict policy: {policy!r}")
+    deduped = incoming.unique(subset=list(key_cols), keep="last")
+    if existing is None or existing.is_empty():
+        return deduped.sort(list(key_cols)), deduped.height, 0, 0
+
+    existing_keys = existing.select(list(key_cols)).unique()
+    matched = deduped.join(existing_keys, on=list(key_cols), how="semi")
+    new_only = deduped.join(existing_keys, on=list(key_cols), how="anti")
+
+    if policy == "fill_missing":
+        if new_only.is_empty():
+            return existing, 0, 0, matched.height
+        merged = pl.concat([existing, new_only], how="vertical").sort(list(key_cols))
+        return merged, new_only.height, 0, matched.height
+
+    kept_existing = existing.join(
+        deduped.select(list(key_cols)), on=list(key_cols), how="anti"
+    )
+    merged = pl.concat([kept_existing, deduped], how="vertical").sort(list(key_cols))
+    return merged, new_only.height, matched.height, 0
+
+
+def _futures_minute_view_spec(base: Path) -> tuple[str, bool]:
+    has_period_dirs = (
+        any(p.is_dir() and p.name.startswith("period=") for p in base.iterdir())
+        if base.exists()
+        else False
+    )
+    if has_period_dirs:
+        return parquet_glob(base, "period=*/date=*/*.parquet"), True
+    return parquet_glob(base), False
+
+
+def _parquet_view_sql(name: str, glob: str, *, hive_partitioning: bool = False) -> str:
     # DuckDB cannot bind parameters in CREATE VIEW.
     literal = glob.replace("'", "''")
+    hive_opt = ", hive_partitioning=true" if hive_partitioning else ""
     return (
         f"CREATE OR REPLACE VIEW {name} AS "
-        f"SELECT * FROM read_parquet('{literal}', union_by_name=true)"
+        f"SELECT * FROM read_parquet('{literal}', union_by_name=true{hive_opt})"
     )
 
 
@@ -253,8 +319,11 @@ class DataStore:
         })
         for name, glob in views.items():
             try:
+                hive_part = False
+                if name == "kline_futures_minute":
+                    glob, hive_part = _futures_minute_view_spec(self.data_dir / "kline_futures_minute")
                 with startup_phase(logger, f"DuckDB view {name}"):
-                    db.execute(_parquet_view_sql(name, glob))
+                    db.execute(_parquet_view_sql(name, glob, hive_partitioning=hive_part))
             except Exception:  # noqa: BLE001
                 # 空数据目录(首次启动)或权限问题时 DuckDB 会抛 IOException;
                 # 跨版本/平台也可能抛 CatalogException 等。空目录缺视图不影响启动
@@ -465,7 +534,7 @@ class KlineRepository:
             finally:
                 cursor.close()
 
-    def refresh_view(self, name: str, glob: str) -> bool:
+    def refresh_view(self, name: str, glob: str, *, hive_partitioning: bool = False) -> bool:
         """重建指向 parquet glob 的视图 (创建时绑定文件结构, 不读取全部数据行)。
 
         运行期所有视图重建必须走此方法, 不得直连 db.execute:
@@ -479,7 +548,7 @@ class KlineRepository:
         with self._ddl_lock:
             cursor = self._new_cursor()
             try:
-                cursor.execute(_parquet_view_sql(name, glob))
+                cursor.execute(_parquet_view_sql(name, glob, hive_partitioning=hive_partitioning))
                 return True
             except Exception as e:  # noqa: BLE001 — 空目录/权限问题降级为警告, 与既有刷新行为一致
                 logger.warning("refresh view %s failed: %s", name, e)
@@ -2917,7 +2986,10 @@ class KlineRepository:
             if single_path.exists():
                 views[single_name] = single_path.as_posix()
         for name, path in views.items():
-            self.refresh_view(name, path)
+            if name == "kline_futures_minute":
+                self._refresh_futures_minute_view()
+            else:
+                self.refresh_view(name, path)
         with self._ddl_lock:
             cursor = self._new_cursor()
             try:
@@ -3240,20 +3312,48 @@ class KlineRepository:
         self._futures_instruments_cache = df
         return df
 
-    def save_futures_rollover(self, df: pl.DataFrame) -> None:
-        """Atomically persist main-contract rollover events to ``data/futures_rollover.parquet``."""
+    def upsert_futures_rollover(
+        self,
+        df: pl.DataFrame,
+        *,
+        conflict_policy: ConflictPolicy = "overwrite",
+    ) -> FuturesWriteStats:
+        """Merge-upsert main-contract rollover events into ``data/futures_rollover.parquet``."""
         if df.is_empty():
-            return
-        aligned = (
-            self._align_schema(df, FUTURES_ROLLOVER_SCHEMA)
-            .unique(subset=["main_symbol", "trade_date"], keep="last")
-            .sort(["main_symbol", "trade_date"])
-        )
+            return FuturesWriteStats(0, 0, 0, 0, 0, ())
+        aligned = self._align_schema(df, FUTURES_ROLLOVER_SCHEMA)
         out = self.store.data_dir / "futures_rollover.parquet"
         with self._write_lock:
-            self._atomic_write_parquet(aligned, out)
-            self._futures_rollover_cache = aligned
-        self.refresh_view("futures_rollover", out.as_posix())
+            existing = (
+                guarded_collect(scan_futures_rollover_parquet(str(out), glob=False))
+                if out.exists()
+                else None
+            )
+            merged, ins, ovw, skp = _merge_by_policy(
+                existing,
+                aligned,
+                key_cols=("main_symbol", "trade_date"),
+                policy=conflict_policy,
+            )
+            parts: tuple[str, ...] = ()
+            if ins > 0 or ovw > 0 or not out.exists():
+                self._atomic_write_parquet(merged, out)
+                self._futures_rollover_cache = merged
+                parts = ("futures_rollover.parquet",)
+        if parts:
+            self.refresh_view("futures_rollover", out.as_posix())
+        return FuturesWriteStats(
+            total_rows=df.height,
+            written=ins + ovw,
+            inserted=ins,
+            overwritten=ovw,
+            skipped=skp,
+            partitions=parts,
+        )
+
+    def save_futures_rollover(self, df: pl.DataFrame) -> None:
+        """Atomically persist main-contract rollover events to ``data/futures_rollover.parquet``."""
+        self.upsert_futures_rollover(df, conflict_policy="overwrite")
 
     def get_futures_rollover(self, main_symbol: str | None = None) -> pl.DataFrame:
         """Return cached rollover events, optionally filtered by *main_symbol*."""
@@ -3269,18 +3369,58 @@ class KlineRepository:
             return df.filter(pl.col("main_symbol") == main_symbol)
         return df
 
-    def save_futures_daily(self, df: pl.DataFrame) -> None:
-        """Upsert futures daily bars partitioned by ``date=YYYY-MM-DD/part.parquet``."""
+    def upsert_futures_daily(
+        self,
+        df: pl.DataFrame,
+        *,
+        conflict_policy: ConflictPolicy = "overwrite",
+    ) -> FuturesWriteStats:
+        """Merge-upsert futures daily bars partitioned by ``date=YYYY-MM-DD/part.parquet``."""
         if df.is_empty():
-            return
+            return FuturesWriteStats(0, 0, 0, 0, 0, ())
         if "date" not in df.columns or df["date"].null_count() > 0:
             raise ValueError("Futures daily DataFrame must have non-null 'date' column")
         aligned = self._align_schema(df, FUTURES_DAILY_STORAGE_SCHEMA)
-        self._write_daily_partition(aligned, "kline_futures_daily")
-        self.refresh_view(
-            "kline_futures_daily",
-            parquet_glob(self.store.data_dir / "kline_futures_daily"),
+        base = self.store.data_dir / "kline_futures_daily"
+        inserted = overwritten = skipped = 0
+        parts: list[str] = []
+        with self._write_lock:
+            for dt_df in aligned.partition_by("date"):
+                dt = dt_df["date"][0]
+                ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+                out = base / f"date={ds}" / "part.parquet"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                existing = (
+                    guarded_collect(scan_futures_daily_parquet(str(out), glob=False))
+                    if out.exists()
+                    else None
+                )
+                merged, ins, ovw, skp = _merge_by_policy(
+                    existing,
+                    dt_df,
+                    key_cols=("symbol", "date"),
+                    policy=conflict_policy,
+                )
+                if ins > 0 or ovw > 0 or not out.exists():
+                    self._atomic_write_parquet(merged, out)
+                    parts.append(f"date={ds}")
+                inserted += ins
+                overwritten += ovw
+                skipped += skp
+        if parts:
+            self.refresh_view("kline_futures_daily", parquet_glob(base))
+        return FuturesWriteStats(
+            total_rows=df.height,
+            written=inserted + overwritten,
+            inserted=inserted,
+            overwritten=overwritten,
+            skipped=skipped,
+            partitions=tuple(parts),
         )
+
+    def save_futures_daily(self, df: pl.DataFrame) -> None:
+        """Upsert futures daily bars partitioned by ``date=YYYY-MM-DD/part.parquet``."""
+        self.upsert_futures_daily(df, conflict_policy="overwrite")
 
     def get_futures_daily(
         self,
@@ -3333,12 +3473,7 @@ class KlineRepository:
             lf = lf.filter(pl.col("date") <= end_date)
         return guarded_collect(lf.sort(["symbol", "date"]))
 
-    def save_futures_minute(self, df: pl.DataFrame) -> None:
-        """Upsert futures minute bars partitioned by ``trading_date`` (``date=YYYY-MM-DD/part.parquet``)."""
-        if df.is_empty():
-            return
-        if "trading_date" not in df.columns or df["trading_date"].null_count() > 0:
-            raise ValueError("Futures minute DataFrame must have non-null 'trading_date' column")
+    def _normalize_futures_minute_frame(self, df: pl.DataFrame) -> pl.DataFrame:
         # Normalize tz-aware timestamps to Beijing wall-clock naive datetime before schema cast
         # (direct cast in Polars drops timezone metadata without converting UTC -> Asia/Shanghai).
         dt_dtype = df.schema.get("datetime")
@@ -3349,28 +3484,102 @@ class KlineRepository:
                 .dt.replace_time_zone(None)
                 .alias("datetime")
             )
-        aligned = self._align_schema(df, FUTURES_MINUTE_STORAGE_SCHEMA)
+        return self._align_schema(df, FUTURES_MINUTE_STORAGE_SCHEMA)
+
+    def _futures_minute_partition_file(
+        self, trading_date: date, *, period: str = "1m", for_write: bool = False
+    ) -> Path | None:
+        p = _validate_futures_period(period)
         base = self._minute_dir_for("futures")
-        for td_df in aligned.partition_by("trading_date"):
-            td = td_df["trading_date"][0]
-            ds = td.isoformat() if hasattr(td, "isoformat") else str(td)
-            out = base / f"date={ds}" / "part.parquet"
-            out.parent.mkdir(parents=True, exist_ok=True)
-            self._optimistic_upsert_partition(
-                out, td_df, publication=None, key_cols=("symbol", "datetime")
-            )
-        self.refresh_view("kline_futures_minute", parquet_glob(base))
+        modern = base / f"period={p}" / f"date={trading_date.isoformat()}" / "part.parquet"
+        if for_write or modern.exists():
+            return modern
+        if p == "1m":
+            legacy = base / f"date={trading_date.isoformat()}" / "part.parquet"
+            if legacy.exists():
+                return legacy
+        return None
+
+    def _refresh_futures_minute_view(self) -> None:
+        base = self._minute_dir_for("futures")
+        glob, hive_part = _futures_minute_view_spec(base)
+        self.refresh_view("kline_futures_minute", glob, hive_partitioning=hive_part)
+
+    def upsert_futures_minute(
+        self,
+        df: pl.DataFrame,
+        *,
+        period: str = "1m",
+        conflict_policy: ConflictPolicy = "overwrite",
+    ) -> FuturesWriteStats:
+        """Merge-upsert futures minute bars partitioned by ``period={p}/date=YYYY-MM-DD/part.parquet``."""
+        p = _validate_futures_period(period)
+        if df.is_empty():
+            return FuturesWriteStats(0, 0, 0, 0, 0, ())
+        if "trading_date" not in df.columns or df["trading_date"].null_count() > 0:
+            raise ValueError("Futures minute DataFrame must have non-null 'trading_date' column")
+        aligned = self._normalize_futures_minute_frame(df)
+        inserted = overwritten = skipped = 0
+        parts: list[str] = []
+        base = self._minute_dir_for("futures")
+        with self._write_lock:
+            for td_df in aligned.partition_by("trading_date"):
+                td = td_df["trading_date"][0]
+                ds = td.isoformat() if hasattr(td, "isoformat") else str(td)
+                out = self._futures_minute_partition_file(td, period=p, for_write=True)
+                assert out is not None
+                out.parent.mkdir(parents=True, exist_ok=True)
+                legacy = base / f"date={ds}" / "part.parquet" if p == "1m" else None
+                read_src = out if out.exists() else (legacy if legacy and legacy.exists() else None)
+                existing = (
+                    guarded_collect(scan_futures_minute_parquet(str(read_src), glob=False))
+                    if read_src is not None
+                    else None
+                )
+                merged, ins, ovw, skp = _merge_by_policy(
+                    existing,
+                    td_df,
+                    key_cols=("symbol", "datetime"),
+                    policy=conflict_policy,
+                )
+                migrated_legacy = legacy is not None and legacy.exists() and not out.exists()
+                if ins > 0 or ovw > 0 or migrated_legacy or not out.exists():
+                    self._atomic_write_parquet(merged, out)
+                    parts.append(f"period={p}/date={ds}")
+                    if legacy is not None and legacy.exists():
+                        legacy.unlink(missing_ok=True)
+                        with suppress(OSError):
+                            legacy.parent.rmdir()
+                inserted += ins
+                overwritten += ovw
+                skipped += skp
+        if parts:
+            self._refresh_futures_minute_view()
+        return FuturesWriteStats(
+            total_rows=df.height,
+            written=inserted + overwritten,
+            inserted=inserted,
+            overwritten=overwritten,
+            skipped=skipped,
+            partitions=tuple(parts),
+        )
+
+    def save_futures_minute(self, df: pl.DataFrame, *, period: str = "1m") -> None:
+        """Upsert futures minute bars partitioned by ``period={p}/date=YYYY-MM-DD/part.parquet``."""
+        self.upsert_futures_minute(df, period=period, conflict_policy="overwrite")
 
     def get_futures_minute(
         self,
         trading_date: date,
         symbols: Sequence[str] | None = None,
+        *,
+        period: str = "1m",
     ) -> pl.DataFrame:
         """Read a single futures ``trading_date`` partition (preserving night-session bars)."""
-        path = self._minute_partition_path("futures", trading_date)
+        path = self._futures_minute_partition_file(trading_date, period=period, for_write=False)
         if path is None:
             return pl.DataFrame(schema=FUTURES_MINUTE_STORAGE_SCHEMA)
-        lf = scan_futures_minute_parquet(path, glob=False).filter(
+        lf = scan_futures_minute_parquet(str(path), glob=False).filter(
             pl.col("trading_date") == trading_date
         )
         if symbols is not None:
@@ -3382,24 +3591,31 @@ class KlineRepository:
         start_date: date,
         end_date: date,
         symbols: Sequence[str] | None = None,
+        *,
+        period: str = "1m",
     ) -> pl.DataFrame:
         """Read futures minute bars across a ``trading_date`` range."""
+        p = _validate_futures_period(period)
         base = self._minute_dir_for("futures")
-        files: list[str] = []
-        if base.exists():
-            for child in sorted(base.iterdir()):
+        by_date: dict[date, Path] = {}
+        period_dir = base / f"period={p}"
+        for root in ([period_dir, base] if p == "1m" else [period_dir]):
+            if not root.exists():
+                continue
+            for child in sorted(root.iterdir()):
                 if not child.is_dir() or not child.name.startswith("date="):
                     continue
                 try:
                     part_date = date.fromisoformat(child.name[5:])
                 except ValueError:
                     continue
-                if start_date <= part_date <= end_date:
+                if start_date <= part_date <= end_date and part_date not in by_date:
                     part_file = child / "part.parquet"
                     if part_file.exists():
-                        files.append(str(part_file))
-        if not files:
+                        by_date[part_date] = part_file
+        if not by_date:
             return pl.DataFrame(schema=FUTURES_MINUTE_STORAGE_SCHEMA)
+        files = [str(by_date[d]) for d in sorted(by_date)]
         lf = scan_futures_minute_parquet(files, glob=False).filter(
             (pl.col("trading_date") >= start_date) & (pl.col("trading_date") <= end_date)
         )

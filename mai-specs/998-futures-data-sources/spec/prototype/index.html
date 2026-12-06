@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>F2 期货三源协同 — 设置与离线导入原型</title>
+  <link rel="stylesheet" href="../../../_ui/base.css" />
+  <style>
+    .source-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+    .source-tile { border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--elevated) / 0.2); padding: 11px 12px; display: flex; flex-direction: column; gap: 6px; cursor: pointer; text-align: left; transition: border-color .15s, background .15s; }
+    .source-tile:hover { background: hsl(var(--elevated) / 0.4); }
+    .source-tile.active { border-color: hsl(var(--accent) / 0.65); background: hsl(var(--accent) / 0.06); }
+    .source-detail { margin-top: 12px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--elevated) / 0.25); padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .source-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+    .source-name { font-size: 13px; font-weight: 600; color: hsl(var(--fg-primary)); }
+    .source-meta { font-size: 11px; color: hsl(var(--fg-muted)); margin-top: 2px; }
+    .field-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+    .field-label { display: block; font-size: 11px; color: hsl(var(--fg-secondary)); margin-bottom: 4px; }
+    .dropzone { border: 1px dashed hsl(var(--border)); border-radius: 10px; padding: 20px; text-align: center; background: hsl(var(--base)); }
+    .dropzone-title { font-size: 13px; font-weight: 500; color: hsl(var(--fg-primary)); }
+    .dropzone-sub { font-size: 11px; color: hsl(var(--fg-muted)); margin-top: 4px; }
+    .mapping-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+    .mapping-item { border: 1px solid hsl(var(--border) / 0.7); border-radius: 8px; padding: 8px 10px; background: hsl(var(--base)); }
+    .action-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+    .inline-opts { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 12px; color: hsl(var(--fg-secondary)); }
+    .inline-opts label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .summary-strip { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 12px; border-radius: 8px; background: hsl(var(--elevated) / 0.55); font-size: 12px; }
+    .summary-strip b { color: hsl(var(--fg-primary)); font-weight: 600; }
+    .hidden { display: none !important; }
+    @media (max-width: 640px) { .field-row { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header class="tsp-header">
+    <h1>设置</h1>
+    <p>管理账户、数据刷新策略和高级功能配置。</p>
+  </header>
+
+  <div class="tsp-settings-wrap">
+    <nav class="tsp-settings-nav" aria-label="设置分类">
+      <button class="tsp-nav-item active" type="button">数据源</button>
+      <button class="tsp-nav-item" type="button">AI 设置</button>
+      <button class="tsp-nav-item" type="button">实时监控</button>
+      <button class="tsp-nav-item" type="button">页面管理</button>
+      <button class="tsp-nav-item" type="button">网络设置</button>
+      <button class="tsp-nav-item" type="button">导入与备份</button>
+      <button class="tsp-nav-item" type="button">系统设置</button>
+    </nav>
+
+    <main class="tsp-settings-main">
+      <!-- 1. 能力路由（A股权益 + 中国期货分组独立路由） -->
+      <section class="tsp-card" aria-labelledby="cap-routing-heading">
+        <div class="tsp-card-head">
+          <h2 id="cap-routing-heading" class="tsp-card-title">
+            能力路由 <span class="tsp-count">11 个能力</span>
+          </h2>
+        </div>
+
+        <!-- A股 / 权益组 -->
+        <div class="tsp-group-label">
+          <span>A股 / 权益能力（7）</span>
+          <button class="tsp-btn sm" type="button" onclick="toast('A股能力路由已恢复默认')">恢复默认</button>
+        </div>
+        <div class="tsp-cap-grid" id="equity-caps">
+          <div class="tsp-cap-card">
+            <div class="tsp-cap-name">日K</div>
+            <div class="tsp-cap-desc">历史K线与实时覆写</div>
+            <div class="tsp-cap-current"><span class="tsp-dot"></span><span>TickFlow</span></div>
+            <div class="tsp-cap-chips">
+              <button class="tsp-chip active" type="button">TickFlow</button>
+              <button class="tsp-chip" type="button">fuyao</button>
+            </div>
+          </div>
+          <div class="tsp-cap-card">
+            <div class="tsp-cap-name">除权因子</div>
+            <div class="tsp-cap-desc">前复权计算基准</div>
+            <div class="tsp-cap-current"><span class="tsp-dot"></span><span>TickFlow</span></div>
+            <div class="tsp-cap-chips">
+              <button class="tsp-chip active" type="button">TickFlow</button>
+              <button class="tsp-chip" type="button">fuyao</button>
+            </div>
+          </div>
+          <div class="tsp-cap-card">
+            <div class="tsp-cap-name">实时行情</div>
+            <div class="tsp-cap-desc">全市场实时快照</div>
+            <div class="tsp-cap-current"><span class="tsp-dot"></span><span>TickFlow</span></div>
+            <div class="tsp-cap-chips">
+              <button class="tsp-chip active" type="button">TickFlow</button>
+              <button class="tsp-chip" type="button">fuyao</button>
+            </div>
+          </div>
+          <div class="tsp-cap-card">
+            <div class="tsp-cap-name">分钟K</div>
+            <div class="tsp-cap-desc">分时图与分钟回测</div>
+            <div class="tsp-cap-current"><span class="tsp-dot"></span><span>TickFlow</span></div>
+            <div class="tsp-cap-chips">
+              <button class="tsp-chip active" type="button">TickFlow</button>
+              <button class="tsp-chip" type="button" disabled title="未配置 TDXQUANT_API_KEY">TdxQuant</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 中国期货组（F2 新增展示） -->
+        <div class="tsp-group-label">
+          <span>中国期货能力（4）</span>
+          <button class="tsp-btn sm" type="button" id="btn-reset-futures" onclick="toast('期货能力路由已清空为未配置')">清空期货路由</button>
+        </div>
+        <div class="tsp-cap-grid" id="futures-caps"></div>
+      </section>
+
+      <!-- 2. 数据源（复用通用插件网格 + plugin.yaml 表单 Schema 动态渲染详情） -->
+      <section class="tsp-card" aria-labelledby="futures-sources-heading">
+        <div class="tsp-card-head">
+          <h2 id="futures-sources-heading" class="tsp-card-title">
+            数据源 <span class="tsp-count">通用插件网格 · Schema 动态配置</span>
+          </h2>
+        </div>
+
+        <div class="source-grid" role="tablist" aria-label="数据源插件列表">
+          <button class="source-tile" type="button" data-source="tickflow" onclick="selectSource('tickflow')">
+            <div class="source-head">
+              <div class="source-name">TickFlow</div>
+              <span class="tsp-badge ok">权益</span>
+            </div>
+            <div class="source-meta">日K / 除权 / 实时 / 分钟</div>
+          </button>
+          <button class="source-tile" type="button" data-source="fuyao" onclick="selectSource('fuyao')">
+            <div class="source-head">
+              <div class="source-name">fuyao</div>
+              <span class="tsp-badge ok">权益</span>
+            </div>
+            <div class="source-meta">单 Key Schema（FUYAO_API_KEY）</div>
+          </button>
+          <button class="source-tile active" type="button" data-source="tqsdk" onclick="selectSource('tqsdk')">
+            <div class="source-head">
+              <div class="source-name">天勤量化（TqSdk）</div>
+              <span class="tsp-badge ok" id="tqsdk-tile-badge">期货 · 已就绪</span>
+            </div>
+            <div class="source-meta">多字段 Schema · 维表 / 日K / 多周期分钟 / 实时</div>
+          </button>
+          <button class="source-tile" type="button" data-source="akshare_futures" onclick="selectSource('akshare_futures')">
+            <div class="source-head">
+              <div class="source-name">AkShare 期货</div>
+              <span class="tsp-badge ok" id="ak-tile-badge">期货 · 免账号</span>
+            </div>
+            <div class="source-meta">无凭据依赖型 · 日K / 主连 / 结算价 / 维表</div>
+          </button>
+        </div>
+
+        <!-- 选中 TqSdk：由 plugin.yaml 表单 Schema 动态渲染的详情面板 -->
+        <div class="source-detail" id="detail-tqsdk">
+          <div class="source-head">
+            <div>
+              <div class="source-name">天勤量化（TqSdk 免费版）<span class="tsp-count" style="margin-left:6px;">plugin.yaml 表单 Schema 动态渲染</span></div>
+              <div class="source-meta mono">auth_fields: [TQSDK_USER, TQSDK_PASSWORD] · secrets.json 优先</div>
+            </div>
+            <span class="tsp-badge ok" id="tqsdk-status-badge">已就绪</span>
+          </div>
+
+          <div class="tsp-alert warn" id="tqsdk-limit-note">
+            免费版仅提供近期历史深度（单合约最多约 8000 根 K 线，可按需选择 15m/60m 获取更长跨度）；更深历史请使用下方「离线历史数据导入」或将期货日K路由至 AkShare。
+          </div>
+
+          <div class="tsp-alert danger hidden" id="tqsdk-probe-err">
+            探测失败：快期账号或密码无效（鉴权被拒）。凭据未保存，请核对快期账号后重试。
+          </div>
+
+          <div id="tqsdk-saved-info" class="summary-strip">
+            <span>当前账号：<b class="mono">138****6012</b></span>
+            <span>来源：<b>secrets.json</b></span>
+            <span>支持分钟周期：<b class="mono">1m / 5m / 15m / 30m / 60m</b></span>
+          </div>
+
+          <div class="field-row">
+            <div>
+              <label class="field-label" for="tq-user">快期账号（TQSDK_USER）</label>
+              <input id="tq-user" class="tsp-input mono" type="text" placeholder="输入快期手机号或用户名" value="" />
+            </div>
+            <div>
+              <label class="field-label" for="tq-pass">快期密码（TQSDK_PASSWORD）</label>
+              <input id="tq-pass" class="tsp-input mono" type="password" placeholder="输入快期密码（密文保存，不回传明文）" value="" />
+            </div>
+          </div>
+
+          <div class="action-row" style="margin-top: 2px;">
+            <button class="tsp-btn primary" type="button" id="btn-tq-save" onclick="toast('已提交通用插件先探后存校验（静态原型演示）')">保存并检测</button>
+            <button class="tsp-btn danger sm" type="button" id="btn-tq-clear" onclick="toast('已清除本地快期凭据')">清除凭据</button>
+          </div>
+        </div>
+
+        <!-- 选中 AkShare 期货：无凭据依赖型插件详情面板 -->
+        <div class="source-detail hidden" id="detail-akshare">
+          <div class="source-head">
+            <div>
+              <div class="source-name">AkShare 期货</div>
+              <div class="source-meta">免账号 · 提供日K、主连日K、结算价、持仓量与维表补齐（缺失规格回退 F1 specs.py 默认规则）</div>
+            </div>
+            <span class="tsp-badge ok" id="ak-status-badge">已就绪</span>
+          </div>
+
+          <div class="summary-strip" id="ak-env-info">
+            <span>Python 依赖：<b class="mono">akshare 1.15.x</b></span>
+            <span>声明能力：<b>期货日K / 期货合约维表</b></span>
+          </div>
+
+          <div class="tsp-alert warn hidden" id="ak-missing-err">
+            未检测到 akshare 依赖。请在后端环境安装 akshare 后刷新状态。
+          </div>
+
+          <div class="tsp-alert">
+            不提供盘中实时快照与高频分钟K；选定 AkShare 拉取日K失败时直接报错，不自动切换至其他源。
+          </div>
+
+          <div class="action-row" style="margin-top: 2px;">
+            <button class="tsp-btn" type="button" onclick="toast('AkShare 环境检测通过（静态原型演示）')">检测可用性</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 期货离线历史数据导入（3 步：选择文件 → 预览与映射确认 → 导入结果） -->
+      <section class="tsp-card" aria-labelledby="offline-import-heading">
+        <div class="tsp-card-head">
+          <h2 id="offline-import-heading" class="tsp-card-title">
+            期货离线历史数据导入 <span class="tsp-count">CSV / Parquet</span>
+          </h2>
+          <button class="tsp-btn sm" type="button" id="btn-derive-rollover" onclick="toast('已触发基于本地期货日K推导主连换月表（静态原型演示）')">
+            从日K推导主连换月表
+          </button>
+        </div>
+
+        <ol class="tsp-stepper" aria-label="导入进度" id="import-stepper">
+          <li class="tsp-step done" data-step="1"><span class="tsp-step-num">1</span>选择文件</li>
+          <li class="tsp-step active" data-step="2"><span class="tsp-step-num">2</span>预览与映射确认</li>
+          <li class="tsp-step" data-step="3"><span class="tsp-step-num">3</span>导入结果</li>
+        </ol>
+
+        <!-- Step 1 视图 -->
+        <div id="step-1-pane" class="hidden">
+          <div class="field-row" style="margin-bottom: 12px;">
+            <div>
+              <label class="field-label" for="imp-dataset">数据类型</label>
+              <select id="imp-dataset" class="tsp-select" onchange="togglePeriodField()">
+                <option value="daily">期货日K（kline_futures_daily）</option>
+                <option value="minute" selected>期货分钟K（kline_futures_minute）</option>
+                <option value="rollover">主连换月表（futures_rollover）</option>
+              </select>
+            </div>
+            <div id="imp-period-wrap">
+              <label class="field-label" for="imp-period">分钟周期（period）</label>
+              <select id="imp-period" class="tsp-select mono">
+                <option value="1m">1m（1分钟）</option>
+                <option value="5m" selected>5m（5分钟）</option>
+                <option value="15m">15m（15分钟）</option>
+                <option value="30m">30m（30分钟）</option>
+                <option value="60m">60m（60分钟）</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="imp-preset">格式预设</label>
+              <select id="imp-preset" class="tsp-select">
+                <option value="auto" selected>自动识别表头</option>
+                <option value="tqsdk">天勤（TqSdk）导出 CSV/Parquet</option>
+                <option value="standard">标准内部格式</option>
+              </select>
+            </div>
+          </div>
+          <div class="dropzone">
+            <div class="dropzone-title">拖拽 CSV / Parquet 文件到此处，或点击选择文件</div>
+            <div class="dropzone-sub">单文件上限 50MB（超大深历史文件请使用 CLI）；预检将自动校验代码归一、时区转北京墙钟、周期一致性与夜盘交易日</div>
+            <div style="margin-top: 12px;">
+              <button class="tsp-btn primary" type="button" onclick="setState('default')">选择示例文件并预检</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2 视图（预检确认） -->
+        <div id="step-2-pane">
+          <div class="summary-strip" id="inspect-summary">
+            <span>文件：<b class="mono">shfe_czce_5m_202610.parquet</b></span>
+            <span>类型：<b>期货分钟K</b></span>
+            <span>周期：<b class="mono">5m</b></span>
+            <span>总行数：<b class="mono">12,480</b></span>
+            <span>涉及合约：<b class="mono">RB2610.SHFE, MA2609.CZCE</b></span>
+            <span>交易日分区：<b class="mono">2026-10-12 ~ 2026-10-16</b></span>
+          </div>
+
+          <div class="tsp-alert warn" id="inspect-warn-box" style="margin-top: 12px;">
+            预检提示：检测到 1,240 行带 UTC 偏移时间戳（如 <span class="mono">2026-10-12T01:05:00Z</span>），已按规则自动转换为北京墙钟时间；可选列 <span class="mono">amount</span> 缺失，落盘时自动补空。
+          </div>
+
+          <div class="tsp-alert danger hidden" id="inspect-error-box" style="margin-top: 12px;">
+            预检拦截：发现 3 行异常数据（第 18 行未知交易所代码 <span class="mono">XX2610</span>；第 42 行时间戳 <span class="mono">2026-10-10 10:05:00</span> 落在非交易日白盘；第 43 行成交量为负 <span class="mono">-1</span>）。请修正源文件或调整映射后重新预检，当前无法写入。
+          </div>
+
+          <div style="margin-top: 12px;">
+            <div class="field-label">列映射确认（源字段 → 内部标准字段）</div>
+            <div class="mapping-grid">
+              <div class="mapping-item"><div class="field-label">symbol（合约代码）</div><select class="tsp-select"><option selected>instrument_id</option><option>symbol</option></select></div>
+              <div class="mapping-item"><div class="field-label">datetime（北京墙钟）</div><select class="tsp-select"><option selected>datetime</option><option>trade_time</option></select></div>
+              <div class="mapping-item"><div class="field-label">open / high / low / close</div><select class="tsp-select"><option selected>open, high, low, close</option></select></div>
+              <div class="mapping-item"><div class="field-label">volume（手）</div><select class="tsp-select"><option selected>volume</option><option>vol</option></select></div>
+              <div class="mapping-item"><div class="field-label">open_interest（手）</div><select class="tsp-select"><option selected>open_interest</option><option>oi</option></select></div>
+            </div>
+          </div>
+
+          <div style="margin-top: 12px;">
+            <div class="field-label">代码归一与夜盘交易日归属抽样预览</div>
+            <div class="tsp-table-wrap">
+              <table class="tsp-table mono">
+                <thead>
+                  <tr>
+                    <th>源合约</th>
+                    <th>归一内部代码</th>
+                    <th>北京墙钟时间</th>
+                    <th>归属 trading_date</th>
+                    <th>收盘价</th>
+                    <th>成交量(手)</th>
+                    <th>持仓量(手)</th>
+                    <th>校验</th>
+                  </tr>
+                </thead>
+                <tbody id="preview-tbody">
+                  <tr>
+                    <td>SHFE.rb2610</td>
+                    <td>RB2610.SHFE</td>
+                    <td>2026-10-09 21:05:00</td>
+                    <td>2026-10-12</td>
+                    <td>3412.0</td>
+                    <td>18240</td>
+                    <td>1423100</td>
+                    <td><span class="tsp-badge ok">通过（夜盘跨周末）</span></td>
+                  </tr>
+                  <tr>
+                    <td>CZCE.MA609</td>
+                    <td>MA2609.CZCE</td>
+                    <td>2026-10-12 09:05:00 <span class="tsp-count">(← UTC)</span></td>
+                    <td>2026-10-12</td>
+                    <td>2518.0</td>
+                    <td>9420</td>
+                    <td>684200</td>
+                    <td><span class="tsp-badge warn">提示（UTC转北京 / 补4位）</span></td>
+                  </tr>
+                  <tr id="bad-row" class="hidden">
+                    <td>XX2610</td>
+                    <td>—</td>
+                    <td>2026-10-10 10:05:00</td>
+                    <td>—</td>
+                    <td>0.0</td>
+                    <td>-1</td>
+                    <td>0</td>
+                    <td><span class="tsp-badge danger">代码非法 / 非交易日白盘 / 负量</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <div class="inline-opts">
+              <span>重复键冲突策略：</span>
+              <label><input type="radio" name="conflict" value="overwrite" checked /> 覆盖重复行（幂等更新）</label>
+              <label><input type="radio" name="conflict" value="fill_missing" /> 仅补缺（保留已有数据）</label>
+            </div>
+            <div style="display: flex; gap: 8px;">
+              <button class="tsp-btn" type="button" onclick="setState('empty')">重新选择文件</button>
+              <button class="tsp-btn primary" type="button" id="btn-apply-import" onclick="setState('success')">确认导入</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 3 视图（导入结果） -->
+        <div id="step-3-pane" class="hidden">
+          <div class="tsp-alert ok">
+            导入完成：写入 12,480 行（新增 11,920 行，覆盖 560 行，跳过 0 行），已原子更新 5 个交易日分区。
+          </div>
+          <div class="summary-strip" style="margin-top: 12px;">
+            <span>目标分区：<b class="mono">data/kline_futures_minute/period=5m/</b></span>
+            <span>合约数：<b class="mono">2</b></span>
+            <span>分区范围：<b class="mono">2026-10-12 ~ 2026-10-16</b></span>
+          </div>
+          <div class="action-row">
+            <span class="tsp-count">本地缓存与 DuckDB 期货视图已刷新</span>
+            <button class="tsp-btn primary" type="button" onclick="setState('empty')">继续导入</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 原型状态切换栏（静态演示专用，非业务 UI） -->
+  <div class="proto-bar" role="region" aria-label="原型状态切换">
+    <span class="proto-bar-tag">静态原型（演示数据）</span>
+    <button class="proto-btn active" data-state="default" onclick="setState('default')">默认态（预检通过）</button>
+    <button class="proto-btn" data-state="empty" onclick="setState('empty')">首次未配置 / 选文件</button>
+    <button class="proto-btn" data-state="error" onclick="setState('error')">预检报错拦截</button>
+    <button class="proto-btn" data-state="probe_fail" onclick="setState('probe_fail')">TqSdk 探测失败</button>
+    <button class="proto-btn" data-state="success" onclick="setState('success')">导入成功态</button>
+    <button class="proto-btn" type="button" onclick="document.documentElement.classList.toggle('dark')">切换亮/暗</button>
+  </div>
+
+  <script>
+    const FUTURES_CAPS_CONFIGURED = [
+      { id: 'futures_instruments', label: '期货合约维表', desc: '合约乘数、保证金与交易时段', current: 'tqsdk', usable: true, cands: [['tqsdk', 'TqSdk'], ['akshare_futures', 'AkShare']], pending: [] },
+      { id: 'futures_daily', label: '期货日K', desc: '期货历史日线、结算价与持仓量', current: 'akshare_futures', usable: true, cands: [['akshare_futures', 'AkShare'], ['tqsdk', 'TqSdk']], pending: [] },
+      { id: 'futures_minute', label: '期货分钟K', desc: '夜盘与日盘多周期分钟线（1m–60m）', current: 'tqsdk', usable: true, cands: [['tqsdk', 'TqSdk']], pending: [] },
+      { id: 'futures_realtime', label: '期货实时行情', desc: '盘中/夜盘快照（实时轮询将于后续阶段启用）', current: 'tqsdk', usable: true, cands: [['tqsdk', 'TqSdk']], pending: [] },
+    ];
+    const FUTURES_CAPS_EMPTY = [
+      { id: 'futures_instruments', label: '期货合约维表', desc: '合约乘数、保证金与交易时段', current: '', usable: false, cands: [['akshare_futures', 'AkShare']], pending: [['tqsdk', 'TqSdk', '未配置快期账号']] },
+      { id: 'futures_daily', label: '期货日K', desc: '期货历史日线、结算价与持仓量', current: '', usable: false, cands: [['akshare_futures', 'AkShare']], pending: [['tqsdk', 'TqSdk', '未配置快期账号']] },
+      { id: 'futures_minute', label: '期货分钟K', desc: '夜盘与日盘多周期分钟线（1m–60m）', current: '', usable: false, cands: [], pending: [['tqsdk', 'TqSdk', '未配置快期账号']] },
+      { id: 'futures_realtime', label: '期货实时行情', desc: '盘中/夜盘快照（实时轮询将于后续阶段启用）', current: '', usable: false, cands: [], pending: [['tqsdk', 'TqSdk', '未配置快期账号']] },
+    ];
+
+    function selectSource(name) {
+      document.querySelectorAll('.source-tile').forEach(b => b.classList.toggle('active', b.dataset.source === name));
+      document.getElementById('detail-tqsdk').classList.toggle('hidden', name !== 'tqsdk');
+      document.getElementById('detail-akshare').classList.toggle('hidden', name !== 'akshare_futures');
+      if (name === 'tickflow' || name === 'fuyao') {
+        toast(`已选中 ${name}（沿用现有权益数据源详情区）`);
+      }
+    }
+
+    function togglePeriodField() {
+      const ds = document.getElementById('imp-dataset').value;
+      document.getElementById('imp-period-wrap').classList.toggle('hidden', ds !== 'minute');
+    }
+
+    function renderFuturesCaps(list) {
+      const el = document.getElementById('futures-caps');
+      el.innerHTML = list.map(cap => {
+        const statusText = cap.usable
+          ? (cap.cands.find(c => c[0] === cap.current)?.[1] || cap.current)
+          : (cap.current ? '能力不可用' : '未配置');
+        return `
+        <div class="tsp-cap-card">
+          <div class="tsp-cap-name">${cap.label}</div>
+          <div class="tsp-cap-desc">${cap.desc}</div>
+          <div class="tsp-cap-current">
+            <span class="tsp-dot ${cap.usable ? '' : 'warn'}"></span>
+            <span style="color:${cap.usable ? 'inherit' : 'hsl(var(--warning))'}">${statusText}</span>
+          </div>
+          <div class="tsp-cap-chips">
+            ${cap.cands.map(([k, v]) => `<button class="tsp-chip ${cap.current === k ? 'active' : ''}" type="button" onclick="toast('「${cap.label}」已切换为 ${v}')">${v}</button>`).join('')}
+            ${cap.pending.map(([, v, note]) => `<button class="tsp-chip" type="button" disabled title="${note}">${v}</button>`).join('')}
+            ${cap.cands.length === 0 && cap.pending.length === 0 ? '<span class="tsp-count">暂无可用提供方</span>' : ''}
+          </div>
+        </div>
+      `;
+      }).join('');
+    }
+
+    function setStepper(activeStep) {
+      document.querySelectorAll('#import-stepper .tsp-step').forEach(li => {
+        const s = Number(li.dataset.step);
+        li.classList.remove('active', 'done');
+        if (s < activeStep) li.classList.add('done');
+        else if (s === activeStep) li.classList.add('active');
+      });
+    }
+
+    function setState(mode) {
+      document.querySelectorAll('.proto-btn[data-state]').forEach(b => b.classList.toggle('active', b.dataset.state === mode));
+      const s1 = document.getElementById('step-1-pane');
+      const s2 = document.getElementById('step-2-pane');
+      const s3 = document.getElementById('step-3-pane');
+      const errBox = document.getElementById('inspect-error-box');
+      const badRow = document.getElementById('bad-row');
+      const applyBtn = document.getElementById('btn-apply-import');
+      const tqBadge = document.getElementById('tqsdk-status-badge');
+      const tqTileBadge = document.getElementById('tqsdk-tile-badge');
+      const tqErr = document.getElementById('tqsdk-probe-err');
+      const tqSaved = document.getElementById('tqsdk-saved-info');
+      const tqClear = document.getElementById('btn-tq-clear');
+
+      // Reset defaults
+      s1.classList.add('hidden'); s2.classList.add('hidden'); s3.classList.add('hidden');
+      errBox.classList.add('hidden'); badRow.classList.add('hidden');
+      applyBtn.disabled = false;
+      tqErr.classList.add('hidden');
+      tqBadge.className = 'tsp-badge ok'; tqBadge.textContent = '已就绪';
+      tqTileBadge.className = 'tsp-badge ok'; tqTileBadge.textContent = '期货 · 已就绪';
+      tqSaved.classList.remove('hidden'); tqClear.classList.remove('hidden');
+
+      if (mode === 'empty') {
+        renderFuturesCaps(FUTURES_CAPS_EMPTY);
+        tqBadge.className = 'tsp-badge warn'; tqBadge.textContent = '未配置';
+        tqTileBadge.className = 'tsp-badge warn'; tqTileBadge.textContent = '期货 · 未配置';
+        tqSaved.classList.add('hidden'); tqClear.classList.add('hidden');
+        s1.classList.remove('hidden');
+        setStepper(1);
+      } else if (mode === 'error') {
+        renderFuturesCaps(FUTURES_CAPS_CONFIGURED);
+        s2.classList.remove('hidden');
+        errBox.classList.remove('hidden');
+        badRow.classList.remove('hidden');
+        applyBtn.disabled = true;
+        setStepper(2);
+      } else if (mode === 'probe_fail') {
+        renderFuturesCaps(FUTURES_CAPS_EMPTY);
+        selectSource('tqsdk');
+        tqBadge.className = 'tsp-badge danger'; tqBadge.textContent = '鉴权失败';
+        tqTileBadge.className = 'tsp-badge danger'; tqTileBadge.textContent = '期货 · 鉴权失败';
+        tqErr.classList.remove('hidden');
+        tqSaved.classList.add('hidden'); tqClear.classList.add('hidden');
+        s2.classList.remove('hidden');
+        setStepper(2);
+      } else if (mode === 'success') {
+        renderFuturesCaps(FUTURES_CAPS_CONFIGURED);
+        s3.classList.remove('hidden');
+        setStepper(3);
+      } else {
+        renderFuturesCaps(FUTURES_CAPS_CONFIGURED);
+        s2.classList.remove('hidden');
+        setStepper(2);
+      }
+    }
+
+    function toast(msg) {
+      const div = document.createElement('div');
+      div.textContent = msg;
+      Object.assign(div.style, {
+        position: 'fixed', top: '16px', right: '16px', zIndex: 1000,
+        padding: '8px 14px', borderRadius: '8px', fontSize: '12px',
+        background: 'hsl(var(--surface))', border: '1px solid hsl(var(--accent))',
+        color: 'hsl(var(--fg-primary))', boxShadow: '0 6px 20px rgba(0,0,0,0.25)'
+      });
+      document.body.appendChild(div);
+      setTimeout(() => div.remove(), 2200);
+    }
+
+    setState('default');
+  </script>
+</body>
+</html>

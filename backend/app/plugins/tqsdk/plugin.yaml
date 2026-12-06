@@ -1,0 +1,32 @@
+# 天勤量化 (TqSdk 免费版) — 中国期货数据源插件
+# 需要安装 tqsdk 依赖并配置快期账号/密码（支持界面表单先探后存，或 .env 配置 TQSDK_USER / TQSDK_PASSWORD）。
+
+name: tqsdk
+display_name: "天勤量化 (TqSdk 免费版)"
+runtime: python
+entry: app.plugins.tqsdk.provider:TqSdkProvider
+check: app.plugins.tqsdk.provider:availability
+datasets: [futures_instruments, futures_daily, futures_minute, futures_realtime]
+description: "天勤量化免费版中国期货数据源。提供期货合约维表、实时快照、近期期货日K与多周期分钟K（1m/5m/15m/30m/60m）。"
+install_hint: "安装 tqsdk Python 依赖后，在下方表单配置快期账号与密码（或在 .env 中配置 TQSDK_USER / TQSDK_PASSWORD）"
+homepage: "https://www.shinnytech.com/tqsdk/"
+homepage_label: "天勤量化官网"
+register_url: "https://account.shinnytech.com/"
+credentials:
+  - key: tqsdk_user
+    env: TQSDK_USER
+    label: "快期账号"
+    type: text
+    required: true
+    secret: false
+    placeholder: "输入快期（天勤）登录账号"
+  - key: tqsdk_password
+    env: TQSDK_PASSWORD
+    label: "快期密码"
+    type: password
+    required: true
+    secret: true
+    placeholder: "输入快期登录密码"
+usage_notes:
+  - "免费版仅提供近期历史深度（单合约最多约 8000 根 K 线，可按需选择 15m/60m 获取更长跨度）；更深历史请使用「离线历史数据导入」或将期货日K路由至 AkShare。"
+  - "TqApi 运行在独立后台线程，不阻塞主服务事件循环；请求失败或超限直接报错，不静默切换其他数据源。"

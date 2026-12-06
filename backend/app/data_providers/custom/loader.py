@@ -6,6 +6,7 @@ import importlib
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -119,6 +120,94 @@ def _plugin_key_masked(name: str, api_key_env: str) -> str:
         return ""
     key = secrets_store.get_env_backed_secret(f"{name.lower()}_api_key", env)
     return secrets_store.mask(key) if key else ""
+
+
+def _build_credentials_status(manifest: dict) -> list[dict]:
+    """解析 plugin.yaml 的 credentials 声明并附带当前脱敏状态与来源（绝不返回明文）。"""
+    raw_fields = manifest.get("credentials") or []
+    if not isinstance(raw_fields, list):
+        return []
+    saved = secrets_store.load()
+    result: list[dict] = []
+    for item in raw_fields:
+        if not isinstance(item, dict) or not item.get("key") or not item.get("env"):
+            continue
+        key = str(item["key"]).strip()
+        env = str(item["env"]).strip()
+        field_type = "password" if str(item.get("type", "text")).lower() == "password" else "text"
+        is_secret = bool(item.get("secret", field_type == "password"))
+        sec_val = str(saved.get(key) or "").strip()
+        env_val = os.environ.get(env, "").strip()
+        effective = sec_val or env_val
+        source = "secrets" if sec_val else ("env" if env_val else "")
+        result.append(
+            {
+                "key": key,
+                "env": env,
+                "label": str(item.get("label") or key),
+                "type": field_type,
+                "required": bool(item.get("required", True)),
+                "secret": is_secret,
+                "placeholder": str(item.get("placeholder") or ""),
+                "configured": bool(effective),
+                "masked": secrets_store.mask(effective) if effective else "",
+                "source": source,
+            }
+        )
+    return result
+
+
+def probe_plugin_credentials(name: str, values: dict[str, str]) -> tuple[bool | None, str]:
+    """调用插件的 probe_credentials(values) 探测多字段凭据（不落盘，严格脱敏）。"""
+    manifest = plugin_manifest(name)
+    if manifest is None:
+        return None, f"插件 '{name}' 不存在"
+    schema = manifest.get("credentials") or []
+    if not isinstance(schema, list) or not schema:
+        return None, f"插件 '{name}' 未声明多字段凭据 Schema"
+    secret_vals = [
+        str(values.get(f["key"]) or "")
+        for f in schema
+        if isinstance(f, dict)
+        and f.get("key")
+        and f.get("secret", str(f.get("type", "text")).lower() == "password")
+        and values.get(f["key"])
+    ]
+    entry = str(manifest.get("entry") or "")
+    if ":" not in entry:
+        return None, f"插件 '{name}' entry 非法"
+    try:
+        if _PLUGIN_STATUS.get(name, {}).get("origin") == "external":
+            from . import packages
+
+            if not (packages.read_state(name) or {}).get("enabled", True):
+                return None, "请先启用插件"
+            module = packages.import_module(manifest, entry.split(":", 1)[0])
+        else:
+            module = importlib.import_module(entry.split(":", 1)[0])
+    except Exception:  # noqa: BLE001 — do not disclose plugin exception payloads
+        return None, "插件模块加载失败，请检查依赖与兼容范围"
+    probe = getattr(module, "probe_credentials", None)
+    if probe is None:
+        return None, f"插件 '{name}' 未提供凭据探测函数"
+    try:
+        ok, reason = probe(values)
+        msg = str(reason) if reason is not None else ""
+        for s in secret_vals:
+            if s:
+                msg = msg.replace(s, "[已隐藏]")
+        return (None if ok is None else bool(ok)), msg
+    except Exception:  # noqa: BLE001 — 防止异常体泄漏凭据
+        return None, "凭据探测未完成，请检查依赖与网络连接"
+
+
+def close_all() -> None:
+    """应用关闭时释放所有已加载数据源连接与后台线程（如 TqApi 工作线程）。"""
+    for name, provider in list(_PROVIDERS.items()):
+        try:
+            provider.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("关闭数据源 %s 失败: %s", name, exc)
 
 
 def plugin_manifest(name: str) -> dict | None:
@@ -684,6 +773,7 @@ def _manifest_status(manifest, available, reason, origin="builtin"):
         "homepage_label": manifest.get("homepage_label", ""),
         "api_key_env": manifest.get("api_key_env", ""),
         "api_key_masked": _plugin_key_masked(name, manifest.get("api_key_env", "")),
+        "credentials_schema": _build_credentials_status(manifest),
         # 计费标识 (可选): 如 "points" → 设置页能力芯片/适配行标注「积分」
         "billing": manifest.get("billing", ""),
         # 计费提示 (可选): 积分消耗与轮询频率/拉取范围的关系, 设置页按警示样式展示

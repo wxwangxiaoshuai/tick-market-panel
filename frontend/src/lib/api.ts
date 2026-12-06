@@ -2267,6 +2267,90 @@ export type ImportCenterPreview =
   | { kind: 'engine'; preview: EngineReleasePreview }
   | { kind: 'page'; preview: { filename: string; size: number; digest: string; source: boolean; suggested_id: string } }
 
+export interface PluginCredentialField {
+  key: string
+  env: string
+  label: string
+  type: 'text' | 'password'
+  required: boolean
+  secret: boolean
+  placeholder?: string
+  configured: boolean
+  masked: string
+  source: 'secrets' | 'env' | ''
+}
+
+export interface PluginCredentialsResult {
+  ok: boolean
+  reason?: string
+  error?: string
+  probe_message?: string | null
+  env_still_active?: boolean
+  plugin_available?: boolean
+  plugin?: PluginDataSourceItem | null
+}
+
+export interface FuturesInspectError {
+  row_no: number
+  field: string
+  value: string
+  reason: string
+}
+
+export interface FuturesInspectReport {
+  import_token: string | null
+  filename: string
+  dataset_type: 'daily' | 'minute' | 'rollover'
+  period: string | null
+  total_rows: number
+  symbols: string[]
+  date_range: [string, string] | null
+  detected_columns: string[]
+  column_map: Record<string, string>
+  missing_required: string[]
+  missing_optional: string[]
+  tz_converted_count: number
+  preview_rows: Record<string, unknown>[]
+  warnings: string[]
+  errors: FuturesInspectError[]
+  can_apply: boolean
+}
+
+export interface FuturesApplyResult {
+  dataset_type: 'daily' | 'minute' | 'rollover'
+  period: string | null
+  total_rows: number
+  written: number
+  inserted: number
+  overwritten: number
+  skipped: number
+  partitions: string[]
+  warnings: string[]
+}
+
+export interface FuturesRolloverDeriveResult {
+  products_processed: number
+  events_written: number
+  inserted: number
+  overwritten: number
+  skipped: number
+  warnings: string[]
+  skipped_products: string[]
+}
+
+export interface FuturesSyncResult {
+  sync_type: 'instruments' | 'daily' | 'minute'
+  provider: string
+  period?: string | null
+  symbols_requested: number
+  symbols_succeeded: number
+  rows_written: number
+  inserted: number
+  overwritten: number
+  skipped: number
+  warnings: string[]
+}
+
 export interface PluginDataSourceItem {
   can_test?: boolean
   origin?: 'builtin' | 'external'
@@ -2288,6 +2372,7 @@ export interface PluginDataSourceItem {
   homepage_label?: string  // 官网入口文案，缺省使用「显示名 官网」
   api_key_env?: string     // 声明后设置页提供 Key 输入框 (先探后存)
   api_key_masked?: string  // 当前生效 Key 的脱敏串 (secrets.json 优先, .env 兜底; 与 TickFlow Key 同一展示契约)
+  credentials_schema?: PluginCredentialField[] // 多字段凭据动态表单 Schema (plugin.yaml credentials)
   billing?: string         // 计费标识 (可选): "points" → 能力芯片/适配行标注「积分」
   billing_note?: string    // 计费提示 (可选): 积分消耗与频率/范围的关系, 按警示样式展示
   usage_notes?: string[]   // 使用要点 (可选): 各能力规模/节奏, 详情卡以列表展示
@@ -3184,6 +3269,63 @@ export const api = {
   },
   clearPluginKey: (plugin: string) =>
     request<PluginKeyResult>(`/api/settings/plugin-key/${encodeURIComponent(plugin)}`, { method: 'DELETE' }),
+  savePluginCredentials: (plugin: string, values: Record<string, string>) =>
+    request<PluginCredentialsResult>('/api/settings/plugin-credentials', {
+      method: 'POST',
+      body: JSON.stringify({ plugin, values }),
+      timeoutMs: 30_000,
+    }),
+  clearPluginCredentials: (plugin: string) =>
+    request<PluginCredentialsResult>(`/api/settings/plugin-credentials/${encodeURIComponent(plugin)}`, {
+      method: 'DELETE',
+    }),
+  checkPluginAvailability: (plugin: string) =>
+    request<PluginCredentialsResult>(`/api/settings/plugins/${encodeURIComponent(plugin)}/check`, {
+      method: 'POST',
+    }),
+  inspectFuturesImport: (formData: FormData) =>
+    request<FuturesInspectReport>('/api/futures/import/inspect', {
+      method: 'POST',
+      body: formData,
+      timeoutMs: 60_000,
+    }),
+  applyFuturesImport: (payload: {
+    import_token?: string | null
+    local_path?: string | null
+    dataset_type: 'daily' | 'minute' | 'rollover'
+    period?: string
+    preset?: 'auto' | 'tqsdk' | 'standard'
+    column_map: Record<string, string>
+    conflict_policy: 'overwrite' | 'fill_missing'
+  }) =>
+    request<FuturesApplyResult>('/api/futures/import/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 120_000,
+    }),
+  deriveFuturesRollover: (payload?: {
+    products?: string[]
+    confirm_days?: number
+    conflict_policy?: 'overwrite' | 'fill_missing'
+  }) =>
+    request<FuturesRolloverDeriveResult>('/api/futures/rollover/derive', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+      timeoutMs: 60_000,
+    }),
+  syncFutures: (payload: {
+    sync_type: 'instruments' | 'daily' | 'minute'
+    symbols?: string[]
+    start_date?: string
+    end_date?: string
+    period?: string
+    include_expired?: boolean
+  }) =>
+    request<FuturesSyncResult>('/api/futures/sync', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 120_000,
+    }),
   testDataSource: (
     provider: string,
     dataset: string,

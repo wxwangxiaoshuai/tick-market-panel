@@ -87,7 +87,13 @@ def detect_rollover_events(
     # Build per-date map: date -> {symbol: (metric_val, volume_val, close_val, contract_code)}
     by_date: dict[date, dict[str, tuple[float, float, float, str]]] = {}
     for row in filtered.select(
-        ["date", "symbol", metric, "volume", "close"]
+        [
+            pl.col("date"),
+            pl.col("symbol"),
+            pl.col(metric).alias("_metric"),
+            pl.col("volume"),
+            pl.col("close"),
+        ]
     ).iter_rows():
         d, sym, m_val, vol_val, close_val = row
         if close_val is None:

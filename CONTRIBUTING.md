@@ -368,7 +368,7 @@ A PR must not be merged if any of the following applies:
 - Write a brief plan with each step and how it will be verified before modifying. For simple changes, one sentence is enough.
 - Do not present guesses as facts. Business semantics that cannot be confirmed from code, tests, or documentation must be explicitly asked about.
 - Do not skip reproduction, root cause analysis, or regression verification just because the user asked to "just fix it".
-- Do not automatically commit, push, merge, delete files, migrate databases, or bulk-overwrite data. Obtain explicit confirmation according to the current session's permission rules when needed.
+- Do not automatically push, merge, delete files, migrate databases, or bulk-overwrite data; obtain explicit confirmation according to the current session's permission rules when needed. When closing out a completed Feature, commit the scoped Feature work locally with `git commit -s` (excluding unrelated workspace/tooling files), and leave `git push` for the user.
 - Do not overwrite existing changes in the working tree. When the same file is being modified concurrently, read the latest content first and preserve both sides' logic.
 - Do not fabricate test results, performance data, GitHub status, or production behavior. Verification that was not run must be clearly marked as such.
 - When reviewing a PR, report issues first, ordered by severity and citing file line numbers. Give the merge recommendation and a brief summary at the end.
@@ -806,7 +806,7 @@ PR 描述必须包含：
 - 修改前用简短计划写明每一步及验证方式；简单改动可只写一句。
 - 不把猜测当成事实。无法从代码、测试或文档确认的业务口径，应明确询问。
 - 不因用户要求“直接修复”就跳过复现、根因分析和回归验证。
-- 不自动执行提交、推送、合并、删除文件、数据库迁移或批量数据覆盖；需要时按当前会话权限规则取得明确确认。
+- 不自动执行推送、合并、删除文件、数据库迁移或批量数据覆盖；需要时按当前会话权限规则取得明确确认。需求结项时，应将本需求范围内的工作内容在本地执行 `git commit -s` 提交（排除无关工程元文件），`git push` 留待用户确认或自行执行。
 - 不覆盖工作区已有改动。遇到同文件并行修改时先读取最新内容并保留双方逻辑。
 - 不虚构测试结果、性能数据、GitHub 状态或线上行为。未运行的验证必须明确标注。
 - 审查 PR 时先报告问题，按严重级别排序并引用文件行号；最后再给合并建议和简短总结。

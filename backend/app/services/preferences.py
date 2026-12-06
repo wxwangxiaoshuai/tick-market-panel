@@ -502,19 +502,21 @@ def get_financial_provider() -> str:
 
 
 def _validated_optional_provider(raw: str, pref_key: str) -> str:
-    """非 TickFlow 能力源 (如期货) 白名单校验: 空串合法; 非空须为已注册插件/自定义源, 否则回退空串。"""
+    """非 TickFlow 能力源 (如期货) 白名单校验: 空串合法; 允许保留已声明但暂不可用的插件名以展示「能力不可用」态。"""
     cleaned = str(raw or "").strip().lower()
     if not cleaned:
         return ""
     try:
         from app.data_providers import custom as custom_sources
-        allowed = custom_sources.names()
+        allowed = set(custom_sources.names()) | {
+            str(p.get("name") or "").lower() for p in custom_sources.list_plugins()
+        }
     except Exception:  # noqa: BLE001
         allowed = set()
     if cleaned in allowed:
         return cleaned
     logger.warning(
-        "数据源偏好 %s=%r 不在可用列表 %s, 回退为空配置",
+        "数据源偏好 %s=%r 不在已声明源列表 %s, 回退为空配置",
         pref_key, cleaned, sorted(allowed))
     return ""
 

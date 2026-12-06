@@ -241,7 +241,11 @@ def test_futures_minute_single_trading_date_partition_preserves_night_bars(
     repo.save_futures_minute(minute_df)
 
     part = (
-        repo.store.data_dir / "kline_futures_minute" / "date=2026-04-13" / "part.parquet"
+        repo.store.data_dir
+        / "kline_futures_minute"
+        / "period=1m"
+        / "date=2026-04-13"
+        / "part.parquet"
     )
     assert part.is_file()
 

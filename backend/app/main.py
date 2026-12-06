@@ -26,6 +26,7 @@ from app.api import (
     ext_pages,
     factors,
     financials,
+    futures,
     guardian,
     import_center,
     indices,
@@ -543,8 +544,10 @@ async def _application_lifespan(app: FastAPI):
         if mrs:
             mrs.stop()
         # webhook/系统通知投递线程池: 放弃排队投递并关闭, 避免通知静默丢失在 daemon 线程里
+        from app.data_providers import custom as custom_sources
         from app.services.quote_service import shutdown_delivery_executors
 
+        custom_sources.close_all()
         shutdown_delivery_executors()
         logger.info("shutdown")
 
@@ -745,6 +748,7 @@ app.include_router(ext_pages.router)
 app.include_router(task_registry.router)
 app.include_router(engine_jobs.router)
 app.include_router(financials.router)
+app.include_router(futures.router)
 app.include_router(stock_analysis.router)
 app.include_router(market_recap.router)
 app.include_router(settings_api.router)

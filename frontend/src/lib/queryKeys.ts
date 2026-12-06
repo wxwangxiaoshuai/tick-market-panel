@@ -57,6 +57,8 @@ export const QK = {
   soundPacks:     ['sound-packs'] as const,
   dataSources:    ['data-sources'] as const,
   capabilityMatrix: ['capability-matrix'] as const,
+  futuresInstruments: ['futures-instruments'] as const,
+  futuresRollover:    ['futures-rollover'] as const,
   quoteStatus:    ['quote-status'] as const,
   quoteInterval:  ['quote-interval'] as const,
   auctionStrategyWindow: ['auction-strategy-window'] as const,

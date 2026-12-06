@@ -41,10 +41,11 @@ import { QK } from '@/lib/queryKeys'
 import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { CAP_LABELS, TIER_RANK, tierRank, tierStyle, TierTag } from '@/lib/capability-labels'
-import { EQUITY_DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
+import { EQUITY_DEFAULT_ROUTING, FUTURES_DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
 import { toast } from '@/components/Toast'
 import { PluginMetadata } from '@/components/data/PluginMetadata'
 import { DataSourceEditor } from './DataSourceEditor'
+import { FuturesOfflineImportCard } from './FuturesOfflineImportCard'
 import { TickFlowKeySection, TierHelpPopover, useInvalidateTierRelated } from './Keys'
 
 const DATASET_LABEL: Record<string, string> = {
@@ -55,6 +56,10 @@ const DATASET_LABEL: Record<string, string> = {
   depth5: '五档',
   financial: '财务',
   full_minute: '全量分钟',
+  futures_instruments: '合约维表',
+  futures_daily: '期货日K',
+  futures_minute: '期货分钟',
+  futures_realtime: '期货实时',
 }
 
 /** 能力图标 (纯展示; 能力清单本身由后端注册表驱动) */
@@ -65,6 +70,10 @@ const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   full_minute: Zap,
   adj_factor: Scale,
   financial: Landmark,
+  futures_instruments: Database,
+  futures_daily: CandlestickIcon,
+  futures_minute: Timer,
+  futures_realtime: Radio,
 }
 
 /** TickFlow 档位要求文本: none → 全档位, null → 不适用, 其余 → starter+ 形式 */
@@ -178,13 +187,22 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
       <div className="mt-2 flex items-center gap-1.5 min-w-0">
         <span className="text-[9px] font-medium uppercase tracking-wider text-muted/50 shrink-0">当前</span>
         {unmet ? (
-          <span
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-warning truncate"
-            title={`「${cap.label}」当前路由的源无法提供该能力 — 可切换下方可用源, 或在数据源区接入其他源`}
-          >
-            <AlertTriangle className="h-3 w-3 shrink-0" />
-            能力不可用
-          </span>
+          !cap.current ? (
+            <span
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted truncate"
+              title={`「${cap.label}」尚未配置提供方 — 请在下方点选可用源`}
+            >
+              未配置
+            </span>
+          ) : (
+            <span
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-warning truncate"
+              title={`「${cap.label}」当前路由的源无法提供该能力 — 可切换下方可用源, 或在数据源区接入其他源`}
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              能力不可用
+            </span>
+          )
         ) : (
           <>
             <span className="h-1.5 w-1.5 rounded-full bg-accent shrink-0" />
@@ -192,6 +210,11 @@ function CapabilityCard({ cap, pendingKey, onSelect }: {
           </>
         )}
       </div>
+      {cap.id === 'futures_realtime' && (
+        <div className="mt-1 text-[10px] text-muted/70">
+          当前仅保存路由配置，盘中/夜盘实时行情订阅暂未开放
+        </div>
+      )}
 
       {/* 候选标签: 点谁该能力就由谁提供 */}
       <div className="flex flex-wrap gap-1 mt-2 pt-2 border-t border-border/50 min-h-[26px] items-center">
@@ -304,7 +327,7 @@ function CapabilityRoutingSection() {
       await qc.cancelQueries({ queryKey: QK.preferences })
       return applyOptimistic(EQUITY_DEFAULT_ROUTING)
     },
-    onSuccess: () => toast('能力路由已恢复默认', 'success'),
+    onSuccess: () => toast('权益能力路由已恢复默认', 'success'),
     onError: (e: Error, _v, ctx) => {
       rollback(ctx)
       toast(`恢复失败: ${e.message}`, 'error')
@@ -312,9 +335,26 @@ function CapabilityRoutingSection() {
     onSettled: invalidateRouting,
   })
 
-  // F1: 期货能力分组 UI 归 F2，此处只展示权益能力以保持纯 A 股设置页零回归
-  const list = (matrix.data?.capabilities ?? []).filter(c => c.market !== 'futures')
-  const anyCustom = list.some(c => c.current !== c.default)
+  const clearFuturesMut = useMutation({
+    mutationFn: () => api.updateDataProviders(FUTURES_DEFAULT_ROUTING),
+    onMutate: async () => {
+      await qc.cancelQueries({ queryKey: QK.capabilityMatrix })
+      await qc.cancelQueries({ queryKey: QK.preferences })
+      return applyOptimistic(FUTURES_DEFAULT_ROUTING)
+    },
+    onSuccess: () => toast('期货能力路由已清空', 'success'),
+    onError: (e: Error, _v, ctx) => {
+      rollback(ctx)
+      toast(`清空失败: ${e.message}`, 'error')
+    },
+    onSettled: invalidateRouting,
+  })
+
+  const allCaps = matrix.data?.capabilities ?? []
+  const equityCaps = allCaps.filter(c => c.market !== 'futures')
+  const futuresCaps = allCaps.filter(c => c.market === 'futures')
+  const equityAnyCustom = equityCaps.some(c => c.current !== c.default)
+  const futuresAnyCustom = futuresCaps.some(c => c.current !== c.default)
 
   return (
     <section className="rounded-card border border-border bg-surface p-5">
@@ -322,18 +362,8 @@ function CapabilityRoutingSection() {
         <div className="flex items-center gap-2.5 min-w-0">
           <Route className="h-4 w-4 text-secondary shrink-0" />
           <h2 className="text-sm font-medium text-foreground">能力路由</h2>
-          <span className="text-[10px] text-muted/60 shrink-0">{list.length} 个能力</span>
+          <span className="text-[10px] text-muted/60 shrink-0">{allCaps.length} 个能力</span>
         </div>
-        {anyCustom && (
-          <button
-            onClick={() => resetMut.mutate()}
-            disabled={resetMut.isPending}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-btn text-xs text-muted hover:text-foreground hover:bg-elevated transition-colors disabled:opacity-50 shrink-0"
-          >
-            <RefreshCw className={`h-3 w-3 ${resetMut.isPending ? 'animate-spin' : ''}`} />
-            恢复默认
-          </button>
-        )}
       </div>
       <p className="text-[11px] text-muted mb-4">
         每个能力独立选择提供方 — 点标签即刻生效。选项只列出当前可提供该能力的源
@@ -353,22 +383,75 @@ function CapabilityRoutingSection() {
             重试
           </button>
         </div>
-      ) : matrix.isLoading || list.length === 0 ? (
+      ) : matrix.isLoading || allCaps.length === 0 ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
           {Array.from({ length: 5 }).map((_, i) => (
             <div key={i} className="h-[120px] rounded-lg border border-border/50 bg-elevated/20 animate-pulse" />
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-          {list.map(cap => (
-            <CapabilityCard
-              key={cap.id}
-              cap={cap}
-              pendingKey={pendingKey}
-              onSelect={(field, provider) => routeMut.mutate({ field, provider })}
-            />
-          ))}
+        <div className="space-y-5">
+          {/* 分组 1: A股 / 权益能力 */}
+          <div>
+            <div className="mb-2.5 flex items-center justify-between gap-3">
+              <h3 className="text-xs font-medium text-foreground">
+                A股 / 权益能力（{equityCaps.length}）
+              </h3>
+              {equityAnyCustom && (
+                <button
+                  type="button"
+                  onClick={() => resetMut.mutate()}
+                  disabled={resetMut.isPending}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-btn text-xs text-muted hover:text-foreground hover:bg-elevated transition-colors disabled:opacity-50 shrink-0"
+                >
+                  <RefreshCw className={`h-3 w-3 ${resetMut.isPending ? 'animate-spin' : ''}`} />
+                  恢复默认
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+              {equityCaps.map(cap => (
+                <CapabilityCard
+                  key={cap.id}
+                  cap={cap}
+                  pendingKey={pendingKey}
+                  onSelect={(field, provider) => routeMut.mutate({ field, provider })}
+                />
+              ))}
+            </div>
+          </div>
+
+          {/* 分组 2: 中国期货能力 */}
+          {futuresCaps.length > 0 && (
+            <div className="pt-4 border-t border-border/60">
+              <div className="mb-2.5 flex items-center justify-between gap-3">
+                <h3 className="text-xs font-medium text-foreground">
+                  中国期货能力（{futuresCaps.length}）
+                </h3>
+                {futuresAnyCustom && (
+                  <button
+                    type="button"
+                    onClick={() => clearFuturesMut.mutate()}
+                    disabled={clearFuturesMut.isPending}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-btn text-xs text-muted hover:text-foreground hover:bg-elevated transition-colors disabled:opacity-50 shrink-0"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    清空期货路由
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {futuresCaps.map(cap => (
+                  <CapabilityCard
+                    key={cap.id}
+                    cap={cap}
+                    pendingKey={pendingKey}
+                    onSelect={(field, provider) => routeMut.mutate({ field, provider })}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </section>
@@ -539,6 +622,175 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
   )
 }
 
+/** 多字段凭据插件动态配置表单 (由 plugin.yaml credentials Schema 驱动, 先探后存)。 */
+function PluginCredentialsConfig({ plugin }: { plugin: PluginDataSourceItem }) {
+  const qc = useQueryClient()
+  const schema = plugin.credentials_schema ?? []
+  const [values, setValues] = useState<Record<string, string>>({})
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({})
+  const [saved, setSaved] = useState(false)
+
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: QK.dataSources })
+    qc.invalidateQueries({ queryKey: QK.capabilityMatrix })
+    qc.invalidateQueries({ queryKey: QK.capabilities })
+    qc.invalidateQueries({ queryKey: QK.quoteStatus })
+  }
+
+  const save = useMutation({
+    mutationFn: () => api.savePluginCredentials(plugin.name, values),
+    onSuccess: (data) => {
+      invalidate()
+      if (data.ok) {
+        setValues({})
+        setSaved(true)
+        setTimeout(() => setSaved(false), 2000)
+        toast(`${plugin.display_name} 凭据验证通过并已保存`, 'success')
+      }
+    },
+    onError: (e: Error) => toast(`保存失败: ${e.message}`, 'error'),
+  })
+
+  const clear = useMutation({
+    mutationFn: () => api.clearPluginCredentials(plugin.name),
+    onSuccess: (data) => {
+      invalidate()
+      if (data.ok) {
+        save.reset()
+        setSaved(false)
+        toast(
+          data.env_still_active
+            ? '已清除界面配置的凭据（.env 中的同名变量仍然生效）'
+            : '凭据已清除',
+          'success',
+        )
+      }
+    },
+    onError: (e: Error) => toast(`清除失败: ${e.message}`, 'error'),
+  })
+
+  const anyConfigured = schema.some(f => f.configured)
+  const hasSecretsConfigured = schema.some(f => f.source === 'secrets')
+  const canSubmit = schema.every(f => !f.required || Boolean((values[f.key] ?? '').trim()))
+
+  return (
+    <div>
+      <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+        <KeyRound className="h-3.5 w-3.5 text-secondary" />
+        <h4 className="text-xs font-medium text-foreground">凭据配置</h4>
+      </div>
+
+      {/* 当前状态与已保存脱敏回显 */}
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex items-center gap-2">
+            {plugin.available ? (
+              <>
+                <CheckCircle2 className="h-4 w-4 text-bear shrink-0" />
+                <span className="text-xs font-medium text-foreground">已就绪</span>
+              </>
+            ) : (
+              <>
+                <AlertCircle className="h-4 w-4 text-muted shrink-0" />
+                <span className="text-xs text-muted">{plugin.status || '未配置凭据'}</span>
+              </>
+            )}
+          </div>
+          {anyConfigured && (
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-secondary">
+              {schema.filter(f => f.configured).map(f => (
+                <span key={f.key} className="font-mono">
+                  {f.label}: {f.masked}
+                  {f.source && <span className="ml-1 text-[10px] text-muted">({f.source === 'secrets' ? 'secrets.json' : '.env'})</span>}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        {hasSecretsConfigured && (
+          <button
+            type="button"
+            onClick={() => clear.mutate()}
+            disabled={clear.isPending || save.isPending}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-btn bg-elevated text-secondary hover:text-danger text-xs transition-colors disabled:opacity-50 shrink-0"
+          >
+            <Trash2 className="h-3 w-3" />
+            清除凭据
+          </button>
+        )}
+      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (canSubmit && !save.isPending) save.mutate()
+        }}
+        className="space-y-2.5"
+      >
+        {schema.map(field => {
+          const isPwd = field.type === 'password'
+          const show = Boolean(revealed[field.key])
+          return (
+            <div key={field.key}>
+              <div className="mb-1 flex items-center justify-between text-[11px]">
+                <label className="text-secondary" htmlFor={`cred-${plugin.name}-${field.key}`}>
+                  {field.label}
+                  {field.required && <span className="ml-0.5 text-danger">*</span>}
+                </label>
+                <span className="font-mono text-[10px] text-muted/70">{field.env}</span>
+              </div>
+              <div className="relative">
+                <input
+                  id={`cred-${plugin.name}-${field.key}`}
+                  aria-label={`${plugin.display_name} ${field.label}`}
+                  type={isPwd && !show ? 'password' : 'text'}
+                  placeholder={field.placeholder || `输入 ${field.label}`}
+                  value={values[field.key] ?? ''}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setValues(prev => ({ ...prev, [field.key]: v }))
+                    if (saved) setSaved(false)
+                    if (save.isSuccess || save.isError) save.reset()
+                  }}
+                  autoComplete="off"
+                  className="w-full px-3 py-2 pr-9 rounded-input bg-base border border-border text-sm font-mono focus:outline-none focus:border-accent transition-colors"
+                />
+                {isPwd && (
+                  <button
+                    type="button"
+                    onClick={() => setRevealed(prev => ({ ...prev, [field.key]: !prev[field.key] }))}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-foreground"
+                    tabIndex={-1}
+                    aria-label={show ? '隐藏' : '显示'}
+                  >
+                    {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        })}
+
+        <button
+          type="submit"
+          disabled={save.isPending || (!canSubmit && !saved)}
+          className="w-full h-9 rounded-xl bg-accent text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-accent/90 disabled:opacity-40 transition-all"
+        >
+          {save.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : saved ? <Check className="h-4 w-4" /> : <Save className="h-4 w-4" />}
+          {save.isPending ? '验证中…' : saved ? '已保存' : '保存并检测'}
+        </button>
+      </form>
+
+      {save.data && !save.data.ok && (
+        <div className="mt-3 text-xs text-danger flex items-start gap-1.5" role="alert">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>探测失败：{save.data.error || '请检查账号与网络'}。凭据未保存，请核对后重试。</span>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** 能力芯片: 三态 — 服务中(高亮+勾) / 已适配(灰) / 档位锁定(锁, 仅 TickFlow)。
  *  paid (插件 billing="points"): 每个芯片尾标注「积分」角标 — 该能力按积分计费。 */
 function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
@@ -621,6 +873,10 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
     realtime: prefs.data?.realtime_data_provider || 'tickflow',
     depth5: prefs.data?.depth5_data_provider || 'tickflow',
     financial: prefs.data?.financial_data_provider || 'tickflow',
+    futures_instruments: prefs.data?.futures_instruments_provider || '',
+    futures_daily: prefs.data?.futures_daily_provider || '',
+    futures_minute: prefs.data?.futures_minute_provider || '',
+    futures_realtime: prefs.data?.futures_realtime_provider || '',
   }
   const servingDatasets = (name: string) =>
     Object.entries(effProvider).filter(([, v]) => v === name).map(([k]) => k)
@@ -783,20 +1039,18 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
               <div
                 key={item.name}
                 onClick={() => {
-                  // 外部插件始终可打开管理详情；内置插件沿用 Key 配置入口。
-                  if (pluginUnavailable && !plugin?.api_key_env && plugin?.origin !== 'external') return
                   setSelected(item.name)
                   // 只有用户自定义源 (YAML) 才进编辑器; tickflow 和插件不可编辑
                   if (customNames.has(item.name)) {
                     editExisting.mutate(item.name)
                   }
                 }}
-                className={`relative text-left rounded-lg border px-3.5 py-3 transition-all ${
-                  pluginUnavailable && !plugin?.api_key_env && plugin?.origin !== 'external'
-                    ? 'border-border/40 bg-elevated/10 opacity-70'
-                    : isSelected
-                      ? 'border-accent/50 bg-accent/5 ring-1 ring-accent/20 cursor-pointer'
-                      : 'border-border/60 bg-elevated/20 hover:bg-elevated/40 cursor-pointer'
+                className={`relative text-left rounded-lg border px-3.5 py-3 transition-all cursor-pointer ${
+                  isSelected
+                    ? 'border-accent/50 bg-accent/5 ring-1 ring-accent/20'
+                    : pluginUnavailable
+                      ? 'border-border/40 bg-elevated/10 opacity-80 hover:opacity-100 hover:bg-elevated/30'
+                      : 'border-border/60 bg-elevated/20 hover:bg-elevated/40'
                 }`}
               >
                 {/* 名称行: 服务点 + 名称 + 档位/第三方标识 */}
@@ -972,6 +1226,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
         </motion.div>
       </AnimatePresence>
 
+      {/* ===== 期货离线历史数据导入 ===== */}
+      <FuturesOfflineImportCard />
+
       {/* 删除确认弹窗 */}
       {confirmDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -1006,7 +1263,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   )
 }
 
-/** 插件详情: 介绍 + 适配能力 + Key 配置合并为单一卡片 */
+/** 插件详情: 介绍 + 适配能力 + Key/凭据配置合并为单一卡片 */
 function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
   refresh: () => void
   plugin: PluginDataSourceItem
@@ -1015,6 +1272,25 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
   servingSet: Set<string>
 }) {
   const declared = new Set(plugin.datasets)
+  const hasEquity = matrixCaps.some(cap => cap.market !== 'futures' && declared.has(cap.id))
+  const hasFutures = matrixCaps.some(cap => cap.market === 'futures' && declared.has(cap.id))
+  const visibleCaps =
+    hasFutures && !hasEquity
+      ? matrixCaps.filter(cap => cap.market === 'futures')
+      : matrixCaps.filter(cap => cap.market !== 'futures' || declared.has(cap.id))
+  const hasCredentialsSchema = Boolean(plugin.credentials_schema && plugin.credentials_schema.length > 0)
+  const checkMut = useMutation({
+    mutationFn: () => api.checkPluginAvailability(plugin.name),
+    onSuccess: (data) => {
+      refresh()
+      if (data.plugin_available) {
+        toast(`${plugin.display_name} 检测可用`, 'success')
+      } else {
+        toast(data.plugin?.status || `${plugin.display_name} 当前不可用`, 'error')
+      }
+    },
+    onError: (e: Error) => toast(`检测失败: ${e.message}`, 'error'),
+  })
   return (
     <section className="rounded-card border border-border bg-surface p-6">
       {/* 介绍 */}
@@ -1050,25 +1326,48 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
       {/* 主体: 操作 + Key 配置 (左) | 能力适配表 (右), 布局对齐 TickFlow 详情 */}
       <div className="mt-5 pt-5 border-t border-border grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-6 items-start">
         <div className="min-w-0">
-          {/* 独立状态行仅用于无 Key 配置区的插件; 有 Key 区时「状态」行已展示, 避免重复 */}
-          {!plugin.available && !plugin.api_key_env && (
-            <div className="flex items-center gap-3">
-              <span className="text-xs text-muted">{plugin.status}</span>
-            </div>
-          )}
-
-          {/* API Key 配置 (声明了 api_key_env 的插件) */}
-          {plugin.api_key_env && plugin.enabled !== false && (
+          {/* 多字段凭据 Schema 插件 (如天勤 TqSdk) */}
+          {hasCredentialsSchema && plugin.enabled !== false ? (
+            <PluginCredentialsConfig key={plugin.name} plugin={plugin} />
+          ) : plugin.api_key_env && plugin.enabled !== false ? (
             <div className={plugin.available ? 'mt-4' : ''}>
               <PluginKeyConfig plugin={plugin} />
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex items-center gap-2 text-xs">
+                {plugin.available ? (
+                  <>
+                    <CheckCircle2 className="h-4 w-4 text-bear shrink-0" />
+                    <span className="font-medium text-foreground">已就绪（免账号）</span>
+                  </>
+                ) : (
+                  <>
+                    <AlertCircle className="h-4 w-4 text-warning shrink-0" />
+                    <span className="text-warning">{plugin.status || plugin.install_hint || '当前不可用'}</span>
+                  </>
+                )}
+              </div>
+              {!plugin.available && plugin.install_hint && (
+                <p className="text-[11px] text-secondary leading-relaxed">{plugin.install_hint}</p>
+              )}
+              <button
+                type="button"
+                onClick={() => checkMut.mutate()}
+                disabled={checkMut.isPending}
+                className="inline-flex items-center gap-1.5 rounded-btn border border-border bg-elevated px-3 py-1.5 text-xs font-medium text-foreground hover:bg-elevated/80 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${checkMut.isPending ? 'animate-spin' : ''}`} />
+                {checkMut.isPending ? '检测中…' : '检测可用性'}
+              </button>
             </div>
           )}
         </div>
 
-        {/* 能力适配表: 全部能力 × 该源适配状态 (样式对齐 TickFlow 能力档位表) */}
+        {/* 能力适配表: 按插件所属市场展示适配状态 (纯期货插件仅展示期货能力, 样式对齐 TickFlow 能力档位表) */}
         <div className="min-w-0">
           <div className="rounded-lg border border-border/60 bg-elevated/20 divide-y divide-border/50">
-            {matrixCaps.filter(cap => cap.market !== 'futures' || declared.has(cap.id)).map(cap => {
+            {visibleCaps.map(cap => {
               const Icon = CAP_ICON[cap.id] ?? Database
               const serving = servingSet.has(cap.id)
               const declaredCap = declared.has(cap.id)

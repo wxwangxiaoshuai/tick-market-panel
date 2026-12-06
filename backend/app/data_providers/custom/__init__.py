@@ -1,5 +1,6 @@
 """Custom data source extension points."""
 from app.data_providers.custom.loader import (
+    close_all,
     create_provider,
     data_sources_dir,
     delete_config,
@@ -15,6 +16,7 @@ from app.data_providers.custom.loader import (
     minute_config_fingerprint,
     names,
     plugin_manifest,
+    probe_plugin_credentials,
     probe_plugin_key,
     provider_has_dataset,
     refresh_plugin,
@@ -23,6 +25,7 @@ from app.data_providers.custom.loader import (
 )
 
 __all__ = [
+    "close_all",
     "create_provider",
     "data_sources_dir",
     "delete_config",
@@ -38,6 +41,7 @@ __all__ = [
     "minute_config_fingerprint",
     "names",
     "plugin_manifest",
+    "probe_plugin_credentials",
     "probe_plugin_key",
     "provider_has_dataset",
     "refresh_plugin",
