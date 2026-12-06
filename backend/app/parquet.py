@@ -40,6 +40,78 @@ ENRICHED_STORAGE_SCHEMA: dict[str, pl.DataType] = {
     "quote_ts": pl.Int64,
 }
 
+FUTURES_INSTRUMENTS_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "exchange": pl.Utf8,
+    "product_id": pl.Utf8,
+    "contract_type": pl.Utf8,
+    "multiplier": pl.Float64,
+    "price_tick": pl.Float64,
+    "margin_ratio": pl.Float64,
+    "limit_ratio": pl.Float64,
+    "session_profile": pl.Utf8,
+    "fee_type": pl.Utf8,
+    "open_fee": pl.Float64,
+    "close_fee": pl.Float64,
+    "close_today_fee": pl.Float64,
+    "listing_date": pl.Date,
+    "expire_date": pl.Date,
+    "underlying_symbol": pl.Utf8,
+    "updated_at": pl.Int64,
+}
+
+FUTURES_ROLLOVER_SCHEMA: dict[str, pl.DataType] = {
+    "main_symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "from_symbol": pl.Utf8,
+    "to_symbol": pl.Utf8,
+    "roll_gap": pl.Float64,
+    "roll_ratio": pl.Float64,
+    "source": pl.Utf8,
+}
+
+FUTURES_DAILY_STORAGE_SCHEMA: dict[str, pl.DataType] = {
+    **DAILY_STORAGE_SCHEMA,
+    "open_interest": pl.Float64,
+    "settlement_price": pl.Float64,
+    "pre_settlement": pl.Float64,
+}
+
+FUTURES_ENRICHED_STORAGE_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "date": pl.Date,
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    "close": pl.Float64,
+    "volume": pl.Float64,
+    "amount": pl.Float64,
+    "raw_close": pl.Float64,
+    "raw_high": pl.Float64,
+    "raw_low": pl.Float64,
+    "open_interest": pl.Float64,
+    "settlement_price": pl.Float64,
+    "pre_settlement": pl.Float64,
+    "oi_change": pl.Float64,
+    "limit_up_price": pl.Float64,
+    "limit_down_price": pl.Float64,
+    "quote_ts": pl.Int64,
+}
+
+FUTURES_MINUTE_STORAGE_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "datetime": pl.Datetime("us"),
+    "trading_date": pl.Date,
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    "close": pl.Float64,
+    "volume": pl.Float64,
+    "amount": pl.Float64,
+    "open_interest": pl.Float64,
+}
+
 
 def parquet_glob(directory: PurePath, pattern: str = "**/*.parquet") -> str:
     """Match a Parquet pattern beneath a literal directory on Windows and POSIX."""
@@ -80,5 +152,35 @@ def scan_daily_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
 
 def scan_enriched_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
     kwargs.setdefault("schema", ENRICHED_STORAGE_SCHEMA)
+    kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
+    return scan_parquet_compat(source, **kwargs)
+
+
+def scan_futures_daily_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    kwargs.setdefault("schema", FUTURES_DAILY_STORAGE_SCHEMA)
+    kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
+    return scan_parquet_compat(source, **kwargs)
+
+
+def scan_futures_enriched_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    kwargs.setdefault("schema", FUTURES_ENRICHED_STORAGE_SCHEMA)
+    kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
+    return scan_parquet_compat(source, **kwargs)
+
+
+def scan_futures_minute_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    kwargs.setdefault("schema", FUTURES_MINUTE_STORAGE_SCHEMA)
+    kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
+    return scan_parquet_compat(source, **kwargs)
+
+
+def scan_futures_instruments_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    kwargs.setdefault("schema", FUTURES_INSTRUMENTS_SCHEMA)
+    kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
+    return scan_parquet_compat(source, **kwargs)
+
+
+def scan_futures_rollover_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    kwargs.setdefault("schema", FUTURES_ROLLOVER_SCHEMA)
     kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
     return scan_parquet_compat(source, **kwargs)

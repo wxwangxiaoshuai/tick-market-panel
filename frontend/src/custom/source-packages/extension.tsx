@@ -148,7 +148,7 @@ export function PackageActions({ plugin, refresh }: FrontendSlotContextMap['sett
             <dl className="divide-y divide-border border-y border-border">
               {references.map(cap => <div key={cap.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
                 <dt className="min-w-0 break-words">{cap.label}</dt>
-                <dd className="flex shrink-0 items-center gap-2 text-secondary"><ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />{[...cap.candidates, ...cap.pending].find(candidate => candidate.name === cap.default)?.display || (cap.default === 'tickflow' ? 'TickFlow' : cap.default)}</dd>
+                <dd className="flex shrink-0 items-center gap-2 text-secondary"><ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />{[...cap.candidates, ...cap.pending].find(candidate => candidate.name === cap.default)?.display || (cap.default === 'tickflow' ? 'TickFlow' : (cap.default || '未配置'))}</dd>
               </div>)}
             </dl>
             {missingDefault && <p className="text-xs leading-6 text-amber-800 dark:text-amber-300">部分默认来源当前不可用，相应能力将暂停取数。可在数据源设置中配置或选择其他来源。</p>}

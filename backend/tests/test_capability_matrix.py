@@ -21,6 +21,17 @@ DEFAULT_CURRENT = {
     "depth5_data_provider": "tickflow",
     "realtime_data_provider": "tickflow",
     "financial_data_provider": "tickflow",
+    "futures_instruments_provider": "",
+    "futures_daily_provider": "",
+    "futures_minute_provider": "",
+    "futures_realtime_provider": "",
+}
+
+EQUITY_CAP_IDS = {
+    "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
+}
+FUTURES_CAP_IDS = {
+    "futures_instruments", "futures_daily", "futures_minute", "futures_realtime",
 }
 
 
@@ -34,37 +45,48 @@ def _by_id(matrix: dict) -> dict[str, dict]:
 
 
 def test_registry_covers_all_routing_fields():
-    """注册表是能力的单一权威: 可路由能力与偏好键一一对应、无重复;
-    full_minute 为不可路由能力 (field=None, 仅 TickFlow Expert 提供)。"""
+    """注册表是能力的单一权威: 权益 7 项 + 期货 4 项与偏好键一一对应、无重复。"""
     routable = [c["field"] for c in CAPABILITY_REGISTRY if c["field"] is not None]
     assert sorted(routable) == sorted(DEFAULT_CURRENT)
     assert len(set(routable)) == len(routable)
-    assert {c["id"] for c in CAPABILITY_REGISTRY} == {
-        "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
-    }
+    assert {c["id"] for c in CAPABILITY_REGISTRY} == EQUITY_CAP_IDS | FUTURES_CAP_IDS
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
     assert full_minute["tf_tier"] == "expert"
     for cap in CAPABILITY_REGISTRY:
-        assert cap["default"] == "tickflow"
-        assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
         assert "follow" not in cap
+        if cap["market"] == "equity":
+            assert cap["default"] == "tickflow"
+            assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
+        else:
+            assert cap["market"] == "futures"
+            assert cap["default"] == ""
+            assert cap["tf_tier"] is None
 
 
 def test_matrix_without_third_party_sources(monkeypatch):
-    """无插件无自定义源: 每个能力只剩 TickFlow 候选, 默认路由全部生效。"""
+    """无插件无自定义源: 权益 7 项仅剩 TickFlow 候选并全部生效; 期货 4 项未配置且不耦合 TickFlow。"""
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 11
     for cap in matrix["capabilities"]:
-        names = [c["name"] for c in cap["candidates"]]
-        assert names == ["tickflow"]
-        assert cap["candidates"][0]["kind"] == "builtin"
-        assert cap["tf_available"] is True
-        assert cap["usable"] is True
-        assert cap["pending"] == []
-        assert cap["current"] == cap["effective"] == "tickflow"
+        if cap["market"] == "equity":
+            names = [c["name"] for c in cap["candidates"]]
+            assert names == ["tickflow"]
+            assert cap["candidates"][0]["kind"] == "builtin"
+            assert cap["tf_available"] is True
+            assert cap["usable"] is True
+            assert cap["pending"] == []
+            assert cap["current"] == cap["effective"] == "tickflow"
+        else:
+            assert cap["candidates"] == []
+            assert cap["pending"] == []
+            assert cap["tf_tier"] is None
+            assert cap["tf_available"] is False
+            assert cap["usable"] is False
+            assert cap["current"] == cap["effective"] == ""
+            assert cap["effective_display"] == "未配置"
 
 
 def test_candidates_only_available_unready_goes_pending(monkeypatch):
@@ -289,6 +311,10 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "depth5_data_provider": "d5-src",
         "adj_factor_provider": "adj-src",
         "financial_data_provider": "fin-src",
+        "futures_instruments_provider": "tqsdk",
+        "futures_daily_provider": "akshare_futures",
+        "futures_minute_provider": "tqsdk",
+        "futures_realtime_provider": "tqsdk",
     }
     getter_names = {
         "realtime_data_provider": "get_realtime_data_provider",
@@ -298,6 +324,10 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "depth5_data_provider": "get_depth5_data_provider",
         "adj_factor_provider": "get_adj_factor_provider",
         "financial_data_provider": "get_financial_provider",
+        "futures_instruments_provider": "get_futures_instruments_provider",
+        "futures_daily_provider": "get_futures_daily_provider",
+        "futures_minute_provider": "get_futures_minute_provider",
+        "futures_realtime_provider": "get_futures_realtime_provider",
     }
     for field, getter in getter_names.items():
         monkeypatch.setattr(preferences, getter, lambda f=field: getter_values[f])
@@ -345,3 +375,127 @@ def test_api_endpoint_full_minute_usable_follows_preference(monkeypatch):
     assert fm["effective"] == "eltdx"
     assert fm["usable"] is True
     assert fm["tf_available"] is False
+
+
+def test_futures_capabilities_route_independently_of_tickflow(monkeypatch):
+    """期货 4 项能力独立路由: 不受 TickFlow 档位影响, 声明期货数据集的插件立即可用。"""
+    _fake_sources(
+        monkeypatch,
+        [
+            {
+                "name": "tqsdk",
+                "display_name": "天勤(免费版)",
+                "datasets": ["futures_instruments", "futures_minute", "futures_realtime"],
+                "available": True,
+                "status": "ok",
+            },
+            {
+                "name": "akshare_futures",
+                "display_name": "AkShare 期货",
+                "datasets": ["futures_daily"],
+                "available": True,
+                "status": "ok",
+            },
+        ],
+    )
+    caps = _by_id(
+        build_capability_matrix(
+            dict(
+                DEFAULT_CURRENT,
+                futures_instruments_provider="tqsdk",
+                futures_daily_provider="akshare_futures",
+                futures_realtime_provider="tqsdk",
+            ),
+            tickflow_tier="none",
+        )
+    )
+    assert caps["futures_instruments"]["usable"] is True
+    assert caps["futures_instruments"]["tf_available"] is False
+    assert [c["name"] for c in caps["futures_instruments"]["candidates"]] == ["tqsdk"]
+
+    assert caps["futures_daily"]["usable"] is True
+    assert [c["name"] for c in caps["futures_daily"]["candidates"]] == ["akshare_futures"]
+
+    # 未配置期货分钟源 -> usable=False 即使有候选 tqsdk
+    assert caps["futures_minute"]["effective"] == ""
+    assert caps["futures_minute"]["usable"] is False
+    assert [c["name"] for c in caps["futures_minute"]["candidates"]] == ["tqsdk"]
+
+
+def test_futures_preferences_invalid_source_falls_back_to_empty(monkeypatch):
+    """期货偏好指向非法/已卸载源或 tickflow 时必须回退空串 '', 绝不回退 tickflow。"""
+    from app.services import preferences
+
+    monkeypatch.setattr(custom_sources, "names", lambda: {"tqsdk"})
+    monkeypatch.setattr(
+        preferences,
+        "load",
+        lambda: {
+            "futures_instruments_provider": "tqsdk",
+            "futures_daily_provider": "tickflow",
+            "futures_minute_provider": "removed_plugin",
+            "futures_realtime_provider": "",
+        },
+    )
+    assert preferences.get_futures_instruments_provider() == "tqsdk"
+    assert preferences.get_futures_daily_provider() == ""
+    assert preferences.get_futures_minute_provider() == ""
+    assert preferences.get_futures_realtime_provider() == ""
+
+
+def test_futures_capability_gate_unconfigured_and_configured(monkeypatch):
+    """capability_gate 对未配置期货能力给出明确提示, 配置可用插件后返回 True。"""
+    from app.data_providers.capabilities import capability_gate
+    from app.services import preferences
+
+    _fake_sources(
+        monkeypatch,
+        [
+            {
+                "name": "akshare_futures",
+                "display_name": "AkShare 期货",
+                "datasets": ["futures_daily"],
+                "available": True,
+                "status": "ok",
+            }
+        ],
+    )
+    monkeypatch.setattr(preferences, "get_futures_daily_provider", lambda: "")
+    ok, label = capability_gate("futures_daily", tickflow_tier="none")
+    assert ok is False
+    assert label == "期货日K ← 未配置"
+
+    monkeypatch.setattr(preferences, "get_futures_daily_provider", lambda: "akshare_futures")
+    ok, label = capability_gate("futures_daily", tickflow_tier="none")
+    assert ok is True
+    assert label == "期货日K ← AkShare 期货"
+
+
+def test_delete_data_source_resets_persisted_futures_preferences(monkeypatch):
+    """P1-4 回归: delete_data_source 在 load_all 移除源后仍须真正清理磁盘上的期货偏好。"""
+    from types import SimpleNamespace
+
+    from app.api import settings as settings_api
+    from app.services import preferences
+
+    saved: list[dict] = []
+    persisted = {
+        "futures_daily_provider": "my_fut_src",
+        "futures_realtime_provider": "my_fut_src",
+        "daily_data_provider": "tickflow",
+    }
+    monkeypatch.setattr(custom_sources, "delete_config", lambda _name: None)
+    monkeypatch.setattr(custom_sources, "load_all", lambda: None)
+    monkeypatch.setattr(custom_sources, "names", lambda: set())  # 模拟 load_all 后已卸载
+    monkeypatch.setattr(preferences, "load", lambda: dict(persisted))
+    monkeypatch.setattr(preferences, "save", lambda updates: saved.append(dict(updates)))
+    monkeypatch.setattr(settings_api, "detect_capabilities", lambda: {})
+    monkeypatch.setattr(settings_api, "list_data_sources", lambda: {"ok": True})
+
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+    settings_api.delete_data_source("my_fut_src", req)
+
+    assert saved == [{
+        "futures_daily_provider": "",
+        "futures_realtime_provider": "",
+    }]

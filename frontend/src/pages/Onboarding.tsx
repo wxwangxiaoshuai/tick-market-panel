@@ -706,7 +706,7 @@ function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void
     const desired: Partial<Record<ProviderField, string>> = {}
     const changes: { label: string; to: string }[] = []
     for (const cap of matrix.data.capabilities) {
-      if (!cap.field) continue   // 不可路由能力 (仅 TickFlow 提供) 跳过
+      if (!cap.field || cap.market === 'futures') continue   // 不可路由或期货能力跳过
       const pick = ROUTE_PRIORITY.find(p => (
         p.name === 'tickflow'
           ? cap.tf_available
@@ -731,7 +731,7 @@ function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void
 
   const activeName = prefs.data?.daily_data_provider || 'tickflow'
   const isTickflow = activeName === 'tickflow'
-  const routes = matrix.data?.capabilities ?? []
+  const routes = (matrix.data?.capabilities ?? []).filter(r => r.market !== 'futures')
   // 是否配置成功 —— 免费档(free)或付费档(api_key)都算;None 档算未配置
   const hasKey = settings.data?.mode === 'free' || settings.data?.mode === 'api_key'
   const usableCount = routes.filter(r => r.usable).length

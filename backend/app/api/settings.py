@@ -562,6 +562,10 @@ class DataProvidersIn(BaseModel):
     depth5_data_provider: str | None = None
     realtime_data_provider: str | None = None
     financial_data_provider: str | None = None
+    futures_instruments_provider: str | None = None
+    futures_daily_provider: str | None = None
+    futures_minute_provider: str | None = None
+    futures_realtime_provider: str | None = None
 
 
 class PluginKeyIn(BaseModel):
@@ -662,6 +666,10 @@ def get_preferences() -> dict:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "realtime_data_provider": preferences.get_realtime_data_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "futures_instruments_provider": preferences.get_futures_instruments_provider(),
+        "futures_daily_provider": preferences.get_futures_daily_provider(),
+        "futures_minute_provider": preferences.get_futures_minute_provider(),
+        "futures_realtime_provider": preferences.get_futures_realtime_provider(),
         "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
         "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
         "minute_batch_compress": preferences.get_minute_batch_compress(),
@@ -760,6 +768,10 @@ def get_capability_matrix() -> dict:
             "depth5_data_provider": preferences.get_depth5_data_provider(),
             "adj_factor_provider": preferences.get_adj_factor_provider(),
             "financial_data_provider": preferences.get_financial_provider(),
+            "futures_instruments_provider": preferences.get_futures_instruments_provider(),
+            "futures_daily_provider": preferences.get_futures_daily_provider(),
+            "futures_minute_provider": preferences.get_futures_minute_provider(),
+            "futures_realtime_provider": preferences.get_futures_realtime_provider(),
         },
         tickflow_tier=policy.base_tier_name(),
     )
@@ -867,15 +879,27 @@ def uninstall_plugin(name: str) -> dict:
     if not custom_sources.is_builtin(name):
         raise HTTPException(status_code=404, detail=f"插件 '{name}' 不存在")
     ok, message = custom_sources.uninstall_plugin(name)
-    # 卸载后若该插件正被使用, 回退 tickflow
-    for getter, key, default in [
-        (preferences.get_daily_data_provider, "daily_data_provider", "tickflow"),
-        (preferences.get_minute_data_provider, "minute_data_provider", "tickflow"),
-        (preferences.get_realtime_data_provider, "realtime_data_provider", "tickflow"),
-        (preferences.get_financial_provider, "financial_data_provider", "tickflow"),
-    ]:
-        if getter() == name:
-            preferences.save({key: default})
+    # 卸载后若该插件正被使用, 回退默认源 (读原始落盘值, 避免 load_all 后 getter 自愈漏清)
+    target = name.strip().lower()
+    raw_prefs = preferences.load()
+    reset_updates: dict[str, str] = {}
+    for key, default in (
+        ("daily_data_provider", "tickflow"),
+        ("adj_factor_provider", "tickflow"),
+        ("minute_data_provider", "tickflow"),
+        ("full_minute_data_provider", "tickflow"),
+        ("depth5_data_provider", "tickflow"),
+        ("realtime_data_provider", "tickflow"),
+        ("financial_data_provider", "tickflow"),
+        ("futures_instruments_provider", ""),
+        ("futures_daily_provider", ""),
+        ("futures_minute_provider", ""),
+        ("futures_realtime_provider", ""),
+    ):
+        if str(raw_prefs.get(key, "") or "").strip().lower() == target:
+            reset_updates[key] = default
+    if reset_updates:
+        preferences.save(reset_updates)
     custom_sources.load_all()
     result = list_data_sources()
     result["uninstall_ok"] = ok
@@ -934,16 +958,25 @@ def delete_data_source(name: str, request: Request) -> dict:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     custom_sources.load_all()
-    # 回退被删源的偏好
-    updates: dict = {}
-    if preferences.get_daily_data_provider() == name:
-        updates["daily_data_provider"] = "tickflow"
-    if preferences.get_realtime_data_provider() == name:
-        updates["realtime_data_provider"] = "tickflow"
-    if preferences.get_financial_provider() == name:
-        updates["financial_data_provider"] = "tickflow"
-    if preferences.get_adj_factor_provider() == name:
-        updates["adj_factor_provider"] = "tickflow"
+    # 回退被删源的偏好 (按原始落盘值比对, 避免 load_all 后 getter 自愈导致期货字段漏清)
+    target = name.strip().lower()
+    raw_prefs = preferences.load()
+    updates: dict[str, str] = {}
+    for key, default in (
+        ("daily_data_provider", "tickflow"),
+        ("adj_factor_provider", "tickflow"),
+        ("minute_data_provider", "tickflow"),
+        ("full_minute_data_provider", "tickflow"),
+        ("depth5_data_provider", "tickflow"),
+        ("realtime_data_provider", "tickflow"),
+        ("financial_data_provider", "tickflow"),
+        ("futures_instruments_provider", ""),
+        ("futures_daily_provider", ""),
+        ("futures_minute_provider", ""),
+        ("futures_realtime_provider", ""),
+    ):
+        if str(raw_prefs.get(key, "") or "").strip().lower() == target:
+            updates[key] = default
     if updates:
         preferences.save(updates)
     # 删除源可能触发偏好回退 tickflow, 同步刷新能力快照
@@ -998,6 +1031,10 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "realtime_data_provider": preferences.get_realtime_data_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "futures_instruments_provider": preferences.get_futures_instruments_provider(),
+        "futures_daily_provider": preferences.get_futures_daily_provider(),
+        "futures_minute_provider": preferences.get_futures_minute_provider(),
+        "futures_realtime_provider": preferences.get_futures_realtime_provider(),
     }
 
 

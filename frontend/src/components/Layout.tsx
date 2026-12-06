@@ -185,7 +185,8 @@ function capSquareCls(c: { id: string; usable: boolean }) {
 }
 
 function DataSourceHealthBadge({ matrix, failed, preview }: { matrix: CapabilityMatrix | undefined; failed: boolean; preview: boolean }) {
-  const caps = matrix?.capabilities ?? []
+  // F1: 未接入期货源的纯 A 股用户侧边栏健康计数只统计权益能力，保持 A 股零回归
+  const caps = (matrix?.capabilities ?? []).filter(c => c.market !== 'futures')
   const hasCapabilities = caps.length > 0
   const usableCount = caps.filter(c => c.usable).length
   const down = caps.filter(c => !c.usable)

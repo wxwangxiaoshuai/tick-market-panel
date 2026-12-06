@@ -28,6 +28,7 @@ from app.data_providers import custom as custom_sources
 CAPABILITY_REGISTRY: list[dict] = [
     {
         "id": "daily",
+        "market": "equity",
         "label": "日K",
         "desc": "历史K线与实时覆写",
         "field": "daily_data_provider",
@@ -36,6 +37,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "adj_factor",
+        "market": "equity",
         "label": "除权因子",
         "desc": "前复权计算基准",
         "field": "adj_factor_provider",
@@ -46,6 +48,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "realtime",
+        "market": "equity",
         "label": "实时行情",
         "desc": "全市场实时快照",
         "field": "realtime_data_provider",
@@ -54,6 +57,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "minute",
+        "market": "equity",
         "label": "分钟K",
         "desc": "分时图与分钟回测",
         "field": "minute_data_provider",
@@ -62,6 +66,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "depth5",
+        "market": "equity",
         "label": "五档盘口",
         "desc": "连板梯队封单与盘口深度",
         "field": "depth5_data_provider",
@@ -70,6 +75,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "financial",
+        "market": "equity",
         "label": "财务数据",
         "desc": "财务指标与三大报表",
         "field": "financial_data_provider",
@@ -78,6 +84,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "full_minute",
+        "market": "equity",
         "label": "全量分钟",
         "desc": "盘中全市场当日分钟落盘 (冷启动全天 + 标的池增量)",
         "field": "full_minute_data_provider",
@@ -85,6 +92,42 @@ CAPABILITY_REGISTRY: list[dict] = [
         "tf_tier": "expert",
         # TickFlow 侧需 Expert 档; 插件/自定义源声明 full_minute 数据集即可提供
         # (插件实现 get_intraday_batch / 可选 get_intraday_latest, YAML 仅修复轮)
+    },
+    {
+        "id": "futures_instruments",
+        "market": "futures",
+        "label": "期货合约维表",
+        "desc": "合约乘数、保证金与交易时段",
+        "field": "futures_instruments_provider",
+        "default": "",
+        "tf_tier": None,
+    },
+    {
+        "id": "futures_daily",
+        "market": "futures",
+        "label": "期货日K",
+        "desc": "期货历史日线、结算价与持仓量",
+        "field": "futures_daily_provider",
+        "default": "",
+        "tf_tier": None,
+    },
+    {
+        "id": "futures_minute",
+        "market": "futures",
+        "label": "期货分钟K",
+        "desc": "期货夜盘与日盘分钟线",
+        "field": "futures_minute_provider",
+        "default": "",
+        "tf_tier": None,
+    },
+    {
+        "id": "futures_realtime",
+        "market": "futures",
+        "label": "期货实时行情",
+        "desc": "盘中与夜盘实时快照",
+        "field": "futures_realtime_provider",
+        "default": "",
+        "tf_tier": None,
     },
 ]
 
@@ -135,6 +178,8 @@ def _declared_sources() -> list[dict]:
 
 
 def _display_of(sources: list[dict], name: str) -> str:
+    if not name:
+        return "未配置"
     if name == "tickflow":
         return "TickFlow"
     for s in sources:
@@ -163,7 +208,8 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
     for cap in CAPABILITY_REGISTRY:
         # field=None → 不可路由能力 (仅 TickFlow 提供, 无路由偏好), 生效源恒为默认
         effective = current.get(cap["field"], cap["default"]) if cap["field"] else cap["default"]
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        tf_tier = cap["tf_tier"]
+        tf_available = False if tf_tier is None else (tier_rank >= _TIER_RANK[tf_tier])
         candidates: list[dict] = []
         pending: list[dict] = []
         if tf_available:
@@ -180,14 +226,15 @@ def build_capability_matrix(current: dict[str, str], tickflow_tier: str = "none"
                 "note": None if s["available"] else (s["status"] or "不可用"),
             }
             (candidates if s["available"] else pending).append(entry)
-        usable = any(c["name"] == effective for c in candidates)
+        usable = bool(effective) and any(c["name"] == effective for c in candidates)
         capabilities.append({
             "id": cap["id"],
+            "market": cap.get("market", "equity"),
             "label": cap["label"],
             "desc": cap["desc"],
             "field": cap["field"],
             "default": cap["default"],
-            "tf_tier": cap["tf_tier"],
+            "tf_tier": tf_tier,
             "tf_available": tf_available,
             "usable": usable,
             "current": effective,
@@ -224,6 +271,10 @@ def _current_routing() -> dict[str, str]:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "futures_instruments_provider": preferences.get_futures_instruments_provider(),
+        "futures_daily_provider": preferences.get_futures_daily_provider(),
+        "futures_minute_provider": preferences.get_futures_minute_provider(),
+        "futures_realtime_provider": preferences.get_futures_realtime_provider(),
     }
 
 
@@ -247,7 +298,8 @@ def resolve_capability_sources(tickflow_tier: str = "none") -> list[dict]:
         if not field:
             continue
         effective = current.get(field, cap["default"])
-        tf_available = tier_rank >= _TIER_RANK[cap["tf_tier"]]
+        tf_tier = cap["tf_tier"]
+        tf_available = False if tf_tier is None else (tier_rank >= _TIER_RANK[tf_tier])
         provider_names = {"tickflow"} if tf_available else set()
         provider_names |= {
             s["name"] for s in sources
@@ -255,11 +307,12 @@ def resolve_capability_sources(tickflow_tier: str = "none") -> list[dict]:
         }
         rows.append({
             "id": cap["id"],
+            "market": cap.get("market", "equity"),
             "label": cap["label"],
             "field": field,
             "source": effective,
             "source_display": _display_of(sources, effective),
-            "usable": effective in provider_names,
+            "usable": bool(effective) and effective in provider_names,
             "tf_available": tf_available,
         })
     return rows
@@ -280,6 +333,8 @@ def capability_gate(cap_id: str, tickflow_tier: str | None = None) -> tuple[bool
 
     for row in resolve_capability_sources(tickflow_tier):
         if row["id"] == cap_id:
+            if not row["source"]:
+                return False, f"{row['label']} ← 未配置"
             label = f"{row['label']} ← {row['source_display']}"
             if not row["usable"] and row["source"] == "tickflow" and not row["tf_available"]:
                 label += "(档位不足)"

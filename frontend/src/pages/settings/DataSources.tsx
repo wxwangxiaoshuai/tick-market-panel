@@ -41,7 +41,7 @@ import { QK } from '@/lib/queryKeys'
 import { useCapabilities, usePreferences } from '@/lib/useSharedQueries'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { CAP_LABELS, TIER_RANK, tierRank, tierStyle, TierTag } from '@/lib/capability-labels'
-import { DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
+import { EQUITY_DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
 import { toast } from '@/components/Toast'
 import { PluginMetadata } from '@/components/data/PluginMetadata'
 import { DataSourceEditor } from './DataSourceEditor'
@@ -67,14 +67,16 @@ const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   financial: Landmark,
 }
 
-/** TickFlow 档位要求文本: none → 全档位, 其余 → starter+ 形式 */
-function tierReqText(tier: string): string {
+/** TickFlow 档位要求文本: none → 全档位, null → 不适用, 其余 → starter+ 形式 */
+function tierReqText(tier: string | null): string {
+  if (!tier) return '不适用'
   return tier === 'none' ? '全档位' : `${tier}+`
 }
 
 /** TickFlow 档位要求徽标: 按所需档位配色, 当前档位不足时琥珀描边提示。
  *  仅用于 TickFlow 详情的档位介绍表 (能力卡上不展示档位信息)。 */
-function TierReqChip({ tier, currentLabel }: { tier: string; currentLabel?: string }) {
+function TierReqChip({ tier, currentLabel }: { tier: string | null; currentLabel?: string }) {
+  if (!tier) return null
   const text = tierReqText(tier)
   const req = TIER_RANK[tier] ?? -1
   const unmet = currentLabel != null && tierRank(currentLabel) < req
@@ -121,6 +123,7 @@ function tagCls(active: boolean, disabled = false, interactive = true) {
 
 /** 源名 → 展示名 (特殊值 + 候选/待就绪表查找, 找不到回退原始名) */
 function displayOfName(matrix: CapabilityMatrix | undefined, name: string): string {
+  if (!name) return '未配置'
   if (name === 'tickflow') return 'TickFlow'
   if (name === 'same_as_daily') return '跟随日K'
   for (const cap of matrix?.capabilities ?? []) {
@@ -295,11 +298,11 @@ function CapabilityRoutingSection() {
   })
 
   const resetMut = useMutation({
-    mutationFn: () => api.updateDataProviders(DEFAULT_ROUTING),
+    mutationFn: () => api.updateDataProviders(EQUITY_DEFAULT_ROUTING),
     onMutate: async () => {
       await qc.cancelQueries({ queryKey: QK.capabilityMatrix })
       await qc.cancelQueries({ queryKey: QK.preferences })
-      return applyOptimistic(DEFAULT_ROUTING)
+      return applyOptimistic(EQUITY_DEFAULT_ROUTING)
     },
     onSuccess: () => toast('能力路由已恢复默认', 'success'),
     onError: (e: Error, _v, ctx) => {
@@ -309,7 +312,8 @@ function CapabilityRoutingSection() {
     onSettled: invalidateRouting,
   })
 
-  const list = matrix.data?.capabilities ?? []
+  // F1: 期货能力分组 UI 归 F2，此处只展示权益能力以保持纯 A 股设置页零回归
+  const list = (matrix.data?.capabilities ?? []).filter(c => c.market !== 'futures')
   const anyCustom = list.some(c => c.current !== c.default)
 
   return (
@@ -655,7 +659,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
     mutationFn: async (name: string) => {
       // 一键套用: 该源适配了哪些数据集就接管哪些, 其余回默认
       if (name === 'tickflow') {
-        return api.updateDataProviders(DEFAULT_ROUTING)
+        return api.updateDataProviders(EQUITY_DEFAULT_ROUTING)
       }
       return api.updateDataProviders(
         buildProviderRouting(
@@ -771,9 +775,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
             const installing = installMut.isPending && installMut.variables === item.name
             const uninstalling = uninstallMut.isPending && uninstallMut.variables === item.name
             const declared = new Set(item.datasets)
-            // TickFlow 展示注册表全量能力 (含档位锁定态); 其余源按声明过滤
+            // TickFlow 仅展示自身支持档位体系的能力 (tf_tier != null); 其余源按声明过滤
             const chipCaps = isTf
-              ? matrixCaps
+              ? matrixCaps.filter(c => c.tf_tier != null)
               : matrixCaps.filter(c => declared.has(c.id))
             return (
               <div
@@ -1064,7 +1068,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
         {/* 能力适配表: 全部能力 × 该源适配状态 (样式对齐 TickFlow 能力档位表) */}
         <div className="min-w-0">
           <div className="rounded-lg border border-border/60 bg-elevated/20 divide-y divide-border/50">
-            {matrixCaps.map(cap => {
+            {matrixCaps.filter(cap => cap.market !== 'futures' || declared.has(cap.id)).map(cap => {
               const Icon = CAP_ICON[cap.id] ?? Database
               const serving = servingSet.has(cap.id)
               const declaredCap = declared.has(cap.id)
@@ -1197,10 +1201,10 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
           <TickFlowKeySection right={tierCluster} />
         </div>
         <div className="min-w-0">
-          {/* 能力档位表: 各能力所需档位 + 当前档位可用性 */}
-          {caps.length > 0 && (
+          {/* 能力档位表: 各能力所需档位 + 当前档位可用性 (仅 TickFlow 覆盖的能力) */}
+          {caps.filter(c => c.tf_tier != null).length > 0 && (
             <div className="rounded-lg border border-border/60 bg-elevated/20 divide-y divide-border/50">
-              {caps.map(cap => {
+              {caps.filter(c => c.tf_tier != null).map(cap => {
                 const Icon = CAP_ICON[cap.id] ?? Database
                 return (
                   <div key={cap.id} className="flex items-center gap-2.5 px-3 py-1.5">

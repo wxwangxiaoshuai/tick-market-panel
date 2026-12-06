@@ -501,6 +501,44 @@ def get_financial_provider() -> str:
     return _validated_provider(provider, "financial_data_provider")
 
 
+def _validated_optional_provider(raw: str, pref_key: str) -> str:
+    """非 TickFlow 能力源 (如期货) 白名单校验: 空串合法; 非空须为已注册插件/自定义源, 否则回退空串。"""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return ""
+    try:
+        from app.data_providers import custom as custom_sources
+        allowed = custom_sources.names()
+    except Exception:  # noqa: BLE001
+        allowed = set()
+    if cleaned in allowed:
+        return cleaned
+    logger.warning(
+        "数据源偏好 %s=%r 不在可用列表 %s, 回退为空配置",
+        pref_key, cleaned, sorted(allowed))
+    return ""
+
+
+def get_futures_instruments_provider() -> str:
+    provider = str(load().get("futures_instruments_provider", "") or "")
+    return _validated_optional_provider(provider, "futures_instruments_provider")
+
+
+def get_futures_daily_provider() -> str:
+    provider = str(load().get("futures_daily_provider", "") or "")
+    return _validated_optional_provider(provider, "futures_daily_provider")
+
+
+def get_futures_minute_provider() -> str:
+    provider = str(load().get("futures_minute_provider", "") or "")
+    return _validated_optional_provider(provider, "futures_minute_provider")
+
+
+def get_futures_realtime_provider() -> str:
+    provider = str(load().get("futures_realtime_provider", "") or "")
+    return _validated_optional_provider(provider, "futures_realtime_provider")
+
+
 # ===== 盘后管道拉取内容开关 (A股 / ETF / 指数 独立控制) =====
 
 def get_pipeline_pull_a_share() -> bool:

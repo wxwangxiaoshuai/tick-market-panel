@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
@@ -37,7 +37,21 @@ from app.enriched_generation import (
     get_enriched_generation_snapshot,
 )
 from app.market_time import CN_TZ, cn_today
-from app.parquet import ENRICHED_STORAGE_SCHEMA, parquet_glob, scan_enriched_parquet
+from app.parquet import (
+    ENRICHED_STORAGE_SCHEMA,
+    FUTURES_DAILY_STORAGE_SCHEMA,
+    FUTURES_ENRICHED_STORAGE_SCHEMA,
+    FUTURES_INSTRUMENTS_SCHEMA,
+    FUTURES_MINUTE_STORAGE_SCHEMA,
+    FUTURES_ROLLOVER_SCHEMA,
+    parquet_glob,
+    scan_enriched_parquet,
+    scan_futures_daily_parquet,
+    scan_futures_enriched_parquet,
+    scan_futures_instruments_parquet,
+    scan_futures_minute_parquet,
+    scan_futures_rollover_parquet,
+)
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
 from app.startup_diagnostics import startup_phase
@@ -88,12 +102,22 @@ def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: flo
 
 
 def enriched_dirname(asset_type: str) -> str:
-    """asset_type → enriched parquet 目录名。ETF 走独立目录, 其余(stock)用日K enriched。"""
-    return {"stock": "kline_daily_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
+    """asset_type → enriched parquet 目录名。ETF/期货走独立目录, stock 用日K enriched。"""
+    return {
+        "stock": "kline_daily_enriched",
+        "etf": "kline_etf_enriched",
+        "index": "kline_index_enriched",
+        "futures": "kline_futures_daily_enriched",
+    }[asset_type]
 
 
 def daily_dirname(asset_type: str) -> str:
-    return {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
+    return {
+        "stock": "kline_daily",
+        "etf": "kline_etf_daily",
+        "index": "kline_index_daily",
+        "futures": "kline_futures_daily",
+    }[asset_type]
 
 
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
@@ -145,6 +169,9 @@ class DataStore:
             "kline_etf_enriched",
             "kline_etf_minute",
             "kline_minute",
+            "kline_futures_daily",
+            "kline_futures_daily_enriched",
+            "kline_futures_minute",
             "adj_factor",
             "adj_factor_etf",
             "financials",
@@ -206,12 +233,20 @@ class DataStore:
             name: parquet_glob(self.data_dir / name)
             for name in (
                 "kline_daily", "kline_index_daily", "kline_index_enriched", "kline_etf_daily",
-                "kline_etf_enriched", "kline_etf_minute", "kline_minute", "adj_factor",
-                "adj_factor_etf", "instruments", "instruments_index", "instruments_etf",
+                "kline_etf_enriched", "kline_etf_minute", "kline_minute",
+                "kline_futures_daily", "kline_futures_daily_enriched", "kline_futures_minute",
+                "adj_factor", "adj_factor_etf", "instruments", "instruments_index", "instruments_etf",
                 "instruments_ext", "kline_ext", "depth5",
             )
         }
         views["kline_enriched"] = parquet_glob(self.data_dir / "kline_daily_enriched")
+        for single_name, filename in (
+            ("futures_instruments", "futures_instruments.parquet"),
+            ("futures_rollover", "futures_rollover.parquet"),
+        ):
+            single_path = self.data_dir / filename
+            if single_path.exists():
+                views[single_name] = single_path.as_posix()
         views.update({
             f"financials_{table}": parquet_glob(self.data_dir / "financials" / table, "*.parquet")
             for table in ("metrics", "income", "balance_sheet", "cash_flow", "shares")
@@ -376,6 +411,8 @@ class KlineRepository:
         self._etf_symbol_set_cache: set[str] | None = None
         self._index_enriched_cache: pl.DataFrame | None = None
         self._index_enriched_cache_date: date | None = None
+        self._futures_instruments_cache: pl.DataFrame | None = None
+        self._futures_rollover_cache: pl.DataFrame | None = None
 
         # ---- enriched 后台预热 ----
         # 启动时 compute_indicators (107万行, 低配机 50s+) 移出 lifespan 关键路径,
@@ -487,6 +524,8 @@ class KlineRepository:
         # 指数 enriched 同样只失效不重建 (懒加载)
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._futures_instruments_cache = None
+        self._futures_rollover_cache = None
 
         if background:
             logger.info("cache refresh: enriched 推后台线程预热")
@@ -586,6 +625,8 @@ class KlineRepository:
         self._name_map_cache = None
         self._index_enriched_cache = None
         self._index_enriched_cache_date = None
+        self._futures_instruments_cache = None
+        self._futures_rollover_cache = None
 
     def _refresh_enriched(self) -> bool:
         """刷新 enriched 内存缓存。返回 True 表示因数据换代被丢弃、可重试。
@@ -1867,7 +1908,11 @@ class KlineRepository:
             return None
 
     def _minute_dir_for(self, asset_type: str) -> Path:
-        return self.store.data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
+        if asset_type == "etf":
+            return self.store.data_dir / "kline_etf_minute"
+        if asset_type == "futures":
+            return self.store.data_dir / "kline_futures_minute"
+        return self.store.data_dir / "kline_minute"
 
     def _minute_glob_for(self, asset_type: str) -> str:
         return parquet_glob(self._minute_dir_for(asset_type))
@@ -1878,7 +1923,7 @@ class KlineRepository:
         标记未开启 (存量未迁移) 原样返回, 行为与旧版逐字节一致; 投影异常也按原样
         返回 (fail-open, 与日K缺因子语义一致), 不让复权层破坏数据可用性。
         """
-        if df.is_empty() or not minute_basis_is_raw(self.store.data_dir):
+        if asset_type == "futures" or df.is_empty() or not minute_basis_is_raw(self.store.data_dir):
             return df
         try:
             return apply_minute_adjustment(df, self.store.data_dir, asset_type)
@@ -2855,12 +2900,22 @@ class KlineRepository:
             "kline_etf_enriched": parquet_glob(d / "kline_etf_enriched"),
             "kline_etf_minute": parquet_glob(d / "kline_etf_minute"),
             "kline_minute": parquet_glob(d / "kline_minute"),
+            "kline_futures_daily": parquet_glob(d / "kline_futures_daily"),
+            "kline_futures_daily_enriched": parquet_glob(d / "kline_futures_daily_enriched"),
+            "kline_futures_minute": parquet_glob(d / "kline_futures_minute"),
             "adj_factor": parquet_glob(d / "adj_factor"),
             "adj_factor_etf": parquet_glob(d / "adj_factor_etf"),
             "instruments": parquet_glob(d / "instruments"),
             "instruments_index": parquet_glob(d / "instruments_index"),
             "instruments_etf": parquet_glob(d / "instruments_etf"),
         }
+        for single_name, filename in (
+            ("futures_instruments", "futures_instruments.parquet"),
+            ("futures_rollover", "futures_rollover.parquet"),
+        ):
+            single_path = d / filename
+            if single_path.exists():
+                views[single_name] = single_path.as_posix()
         for name, path in views.items():
             self.refresh_view(name, path)
         with self._ddl_lock:
@@ -2880,8 +2935,12 @@ class KlineRepository:
         Windows 下目标正被并发读取时由 replace_with_retry 短退避穿过。
         """
         tmp = out.with_name(out.name + ".tmp")
-        df.write_parquet(tmp)
-        replace_with_retry(tmp, out)
+        try:
+            df.write_parquet(tmp)
+            replace_with_retry(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
         """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
@@ -2920,6 +2979,7 @@ class KlineRepository:
         publication: EnrichedPublication | None,
         *,
         retries: int = 3,
+        key_cols: Sequence[str] = ("symbol", "date"),
     ) -> None:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
         指纹校验 + 原子替换 + commit。
@@ -2929,12 +2989,14 @@ class KlineRepository:
         把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
         重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
         """
+        keys = list(key_cols)
+
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
-                return incoming.sort(["symbol", "date"])
+                return incoming.unique(subset=keys, keep="last").sort(keys)
             return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
-                subset=["symbol", "date"], keep="last"
-            ).sort(["symbol", "date"])
+                subset=keys, keep="last"
+            ).sort(keys)
 
         for _ in range(retries):
             existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
@@ -3137,3 +3199,210 @@ class KlineRepository:
         elif asset_type == "index":
             self._index_enriched_cache = cache_df
             self._index_enriched_cache_date = dt
+
+    # ------------------------------------------------------------------
+    # China Futures Storage (F1: instruments / rollover / daily / enriched / minute)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _align_schema(df: pl.DataFrame, schema: dict[str, pl.DataType]) -> pl.DataFrame:
+        exprs = [
+            pl.col(col).cast(dtype)
+            if col in df.columns
+            else pl.lit(None, dtype=dtype).alias(col)
+            for col, dtype in schema.items()
+        ]
+        return df.select(exprs)
+
+    def save_futures_instruments(self, df: pl.DataFrame) -> None:
+        """Atomically persist futures contract specs to ``data/futures_instruments.parquet``."""
+        if df.is_empty():
+            return
+        aligned = (
+            self._align_schema(df, FUTURES_INSTRUMENTS_SCHEMA)
+            .unique(subset=["symbol"], keep="last")
+            .sort("symbol")
+        )
+        out = self.store.data_dir / "futures_instruments.parquet"
+        with self._write_lock:
+            self._atomic_write_parquet(aligned, out)
+            self._futures_instruments_cache = aligned
+        self.refresh_view("futures_instruments", out.as_posix())
+
+    def get_futures_instruments(self) -> pl.DataFrame:
+        """Return cached futures contract specs, loading from parquet on cache miss."""
+        if self._futures_instruments_cache is not None:
+            return self._futures_instruments_cache
+        path = self.store.data_dir / "futures_instruments.parquet"
+        if not path.exists():
+            return pl.DataFrame(schema=FUTURES_INSTRUMENTS_SCHEMA)
+        df = guarded_collect(scan_futures_instruments_parquet(str(path), glob=False))
+        self._futures_instruments_cache = df
+        return df
+
+    def save_futures_rollover(self, df: pl.DataFrame) -> None:
+        """Atomically persist main-contract rollover events to ``data/futures_rollover.parquet``."""
+        if df.is_empty():
+            return
+        aligned = (
+            self._align_schema(df, FUTURES_ROLLOVER_SCHEMA)
+            .unique(subset=["main_symbol", "trade_date"], keep="last")
+            .sort(["main_symbol", "trade_date"])
+        )
+        out = self.store.data_dir / "futures_rollover.parquet"
+        with self._write_lock:
+            self._atomic_write_parquet(aligned, out)
+            self._futures_rollover_cache = aligned
+        self.refresh_view("futures_rollover", out.as_posix())
+
+    def get_futures_rollover(self, main_symbol: str | None = None) -> pl.DataFrame:
+        """Return cached rollover events, optionally filtered by *main_symbol*."""
+        if self._futures_rollover_cache is None:
+            path = self.store.data_dir / "futures_rollover.parquet"
+            if not path.exists():
+                return pl.DataFrame(schema=FUTURES_ROLLOVER_SCHEMA)
+            self._futures_rollover_cache = guarded_collect(
+                scan_futures_rollover_parquet(str(path), glob=False)
+            )
+        df = self._futures_rollover_cache
+        if main_symbol is not None:
+            return df.filter(pl.col("main_symbol") == main_symbol)
+        return df
+
+    def save_futures_daily(self, df: pl.DataFrame) -> None:
+        """Upsert futures daily bars partitioned by ``date=YYYY-MM-DD/part.parquet``."""
+        if df.is_empty():
+            return
+        if "date" not in df.columns or df["date"].null_count() > 0:
+            raise ValueError("Futures daily DataFrame must have non-null 'date' column")
+        aligned = self._align_schema(df, FUTURES_DAILY_STORAGE_SCHEMA)
+        self._write_daily_partition(aligned, "kline_futures_daily")
+        self.refresh_view(
+            "kline_futures_daily",
+            parquet_glob(self.store.data_dir / "kline_futures_daily"),
+        )
+
+    def get_futures_daily(
+        self,
+        symbols: Sequence[str] | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """Read futures daily bars with optional symbol and date filters."""
+        base = self.store.data_dir / "kline_futures_daily"
+        if not any(base.rglob("*.parquet")):
+            return pl.DataFrame(schema=FUTURES_DAILY_STORAGE_SCHEMA)
+        lf = scan_futures_daily_parquet(parquet_glob(base))
+        if symbols is not None:
+            lf = lf.filter(pl.col("symbol").is_in(list(symbols)))
+        if start_date is not None:
+            lf = lf.filter(pl.col("date") >= start_date)
+        if end_date is not None:
+            lf = lf.filter(pl.col("date") <= end_date)
+        return guarded_collect(lf.sort(["symbol", "date"]))
+
+    def save_futures_enriched(self, df: pl.DataFrame) -> None:
+        """Upsert futures enriched daily bars (F1 atomic partition write without generation)."""
+        if df.is_empty():
+            return
+        if "date" not in df.columns or df["date"].null_count() > 0:
+            raise ValueError("Futures enriched DataFrame must have non-null 'date' column")
+        aligned = self._align_schema(df, FUTURES_ENRICHED_STORAGE_SCHEMA)
+        self._write_daily_partition(aligned, "kline_futures_daily_enriched")
+        self.refresh_view(
+            "kline_futures_daily_enriched",
+            parquet_glob(self.store.data_dir / "kline_futures_daily_enriched"),
+        )
+
+    def get_futures_enriched(
+        self,
+        symbols: Sequence[str] | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """Read futures enriched daily bars with optional symbol and date filters."""
+        base = self.store.data_dir / "kline_futures_daily_enriched"
+        if not any(base.rglob("*.parquet")):
+            return pl.DataFrame(schema=FUTURES_ENRICHED_STORAGE_SCHEMA)
+        lf = scan_futures_enriched_parquet(parquet_glob(base))
+        if symbols is not None:
+            lf = lf.filter(pl.col("symbol").is_in(list(symbols)))
+        if start_date is not None:
+            lf = lf.filter(pl.col("date") >= start_date)
+        if end_date is not None:
+            lf = lf.filter(pl.col("date") <= end_date)
+        return guarded_collect(lf.sort(["symbol", "date"]))
+
+    def save_futures_minute(self, df: pl.DataFrame) -> None:
+        """Upsert futures minute bars partitioned by ``trading_date`` (``date=YYYY-MM-DD/part.parquet``)."""
+        if df.is_empty():
+            return
+        if "trading_date" not in df.columns or df["trading_date"].null_count() > 0:
+            raise ValueError("Futures minute DataFrame must have non-null 'trading_date' column")
+        # Normalize tz-aware timestamps to Beijing wall-clock naive datetime before schema cast
+        # (direct cast in Polars drops timezone metadata without converting UTC -> Asia/Shanghai).
+        dt_dtype = df.schema.get("datetime")
+        if isinstance(dt_dtype, pl.Datetime) and dt_dtype.time_zone is not None:
+            df = df.with_columns(
+                pl.col("datetime")
+                .dt.convert_time_zone("Asia/Shanghai")
+                .dt.replace_time_zone(None)
+                .alias("datetime")
+            )
+        aligned = self._align_schema(df, FUTURES_MINUTE_STORAGE_SCHEMA)
+        base = self._minute_dir_for("futures")
+        for td_df in aligned.partition_by("trading_date"):
+            td = td_df["trading_date"][0]
+            ds = td.isoformat() if hasattr(td, "isoformat") else str(td)
+            out = base / f"date={ds}" / "part.parquet"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            self._optimistic_upsert_partition(
+                out, td_df, publication=None, key_cols=("symbol", "datetime")
+            )
+        self.refresh_view("kline_futures_minute", parquet_glob(base))
+
+    def get_futures_minute(
+        self,
+        trading_date: date,
+        symbols: Sequence[str] | None = None,
+    ) -> pl.DataFrame:
+        """Read a single futures ``trading_date`` partition (preserving night-session bars)."""
+        path = self._minute_partition_path("futures", trading_date)
+        if path is None:
+            return pl.DataFrame(schema=FUTURES_MINUTE_STORAGE_SCHEMA)
+        lf = scan_futures_minute_parquet(path, glob=False).filter(
+            pl.col("trading_date") == trading_date
+        )
+        if symbols is not None:
+            lf = lf.filter(pl.col("symbol").is_in(list(symbols)))
+        return guarded_collect(lf.sort(["symbol", "datetime"]))
+
+    def get_futures_minute_range(
+        self,
+        start_date: date,
+        end_date: date,
+        symbols: Sequence[str] | None = None,
+    ) -> pl.DataFrame:
+        """Read futures minute bars across a ``trading_date`` range."""
+        base = self._minute_dir_for("futures")
+        files: list[str] = []
+        if base.exists():
+            for child in sorted(base.iterdir()):
+                if not child.is_dir() or not child.name.startswith("date="):
+                    continue
+                try:
+                    part_date = date.fromisoformat(child.name[5:])
+                except ValueError:
+                    continue
+                if start_date <= part_date <= end_date:
+                    part_file = child / "part.parquet"
+                    if part_file.exists():
+                        files.append(str(part_file))
+        if not files:
+            return pl.DataFrame(schema=FUTURES_MINUTE_STORAGE_SCHEMA)
+        lf = scan_futures_minute_parquet(files, glob=False).filter(
+            (pl.col("trading_date") >= start_date) & (pl.col("trading_date") <= end_date)
+        )
+        if symbols is not None:
+            lf = lf.filter(pl.col("symbol").is_in(list(symbols)))
+        return guarded_collect(lf.sort(["symbol", "datetime"]))
