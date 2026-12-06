@@ -2,7 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
 import type { MinuteKlineRow, PriceLimitInfo } from '@/lib/api'
-import { computeIntradayAverage, formatMinuteTime, FULL_DAY_TIMES, summarizeMinutes, getLimitPrices, type DailySummary } from '@/lib/intraday-chart'
+import {
+  computeIntradayAverage,
+  formatMinuteTime,
+  FULL_DAY_TIMES,
+  generateFuturesSessionAxis,
+  pricePrecisionFromTick,
+  summarizeMinutes,
+  getLimitPrices,
+  type DailySummary,
+} from '@/lib/intraday-chart'
 import { useChartTheme, type ChartTheme } from '@/lib/theme'
 import { fmtBigNum, pricePrecision } from '@/lib/format'
 import { intradayScale } from '@/lib/intraday-scale'
@@ -19,7 +28,10 @@ const THEME = {
 }
 
 interface Props {
-  assetType?: 'stock' | 'etf' | 'index'
+  assetType?: 'stock' | 'etf' | 'index' | 'futures'
+  sessionProfile?: string | null
+  multiplier?: number | null
+  priceTick?: number | null
   data: MinuteKlineRow[]
   height?: number
   prevClose?: number
@@ -40,16 +52,60 @@ function isValidPrice(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0
 }
 
-function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: (number | null)[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], assetType?: Props['assetType']): EChartsOption {
-  const digits = pricePrecision(assetType)
+function buildFuturesXAxisLabels(times: string[], daySplitIndex: number | null): Record<number, string> {
+  const map: Record<number, string> = {}
+  if (!times.length) return map
+  map[0] = times[0]
+  map[times.length - 1] = times[times.length - 1]
+  if (daySplitIndex != null && daySplitIndex > 0 && daySplitIndex < times.length) {
+    map[daySplitIndex] = `${times[daySplitIndex - 1]}/${times[daySplitIndex]}`
+  }
+  const keyTimes = new Set(['23:00', '00:00', '01:00', '10:15', '11:30', '13:30'])
+  for (let i = 1; i < times.length - 1; i++) {
+    const t = times[i]
+    if (!keyTimes.has(t)) continue
+    // Avoid label collision with daySplitIndex or endpoints
+    if (daySplitIndex != null && Math.abs(i - daySplitIndex) < 15) continue
+    if (i < 15 || times.length - 1 - i < 15) continue
+    if (t === '10:15' && times[i + 1] === '10:30') {
+      map[i] = '10:15/10:30'
+    } else if (t === '11:30' && (times[i + 1] === '13:30' || times[i + 1] === '13:00')) {
+      map[i] = `11:30/${times[i + 1]}`
+    } else if (t !== '13:30') {
+      map[i] = t
+    }
+  }
+  return map
+}
+
+function buildOption(
+  data: MinuteKlineRow[],
+  prevClose: number | undefined,
+  avgPrices: (number | null)[],
+  lineColor: string,
+  areaColor: string,
+  yMode: YMode,
+  ct: ChartTheme,
+  priceLimit?: PriceLimitInfo,
+  showLimitLines = true,
+  showAvgLine = true,
+  priceLines: Props['priceLines'] = [],
+  assetType?: Props['assetType'],
+  axisTimes: string[] = FULL_DAY_TIMES,
+  daySplitIndex: number | null = null,
+  priceTick?: number | null,
+): EChartsOption {
+  const digits = priceTick != null
+    ? pricePrecisionFromTick(priceTick)
+    : pricePrecision(assetType === 'futures' ? undefined : assetType)
   const limitLinesActive = assetType !== 'index' && showLimitLines && !priceLimit?.no_limit
   // 将数据映射到全天时间轴上的正确位置
-  const timeIndexMap = new Map(FULL_DAY_TIMES.map((t, i) => [t, i]))
-  const closes = new Array(FULL_DAY_TIMES.length).fill(null) as (number | null)[]
-  const highs = new Array(FULL_DAY_TIMES.length).fill(null) as (number | null)[]
-  const lows = new Array(FULL_DAY_TIMES.length).fill(null) as (number | null)[]
-  const avgData = new Array(FULL_DAY_TIMES.length).fill(null) as (number | null)[]
-  const volumes = new Array(FULL_DAY_TIMES.length).fill(null) as (any | null)[]
+  const timeIndexMap = new Map(axisTimes.map((t, i) => [t, i]))
+  const closes = new Array(axisTimes.length).fill(null) as (number | null)[]
+  const highs = new Array(axisTimes.length).fill(null) as (number | null)[]
+  const lows = new Array(axisTimes.length).fill(null) as (number | null)[]
+  const avgData = new Array(axisTimes.length).fill(null) as (number | null)[]
+  const volumes = new Array(axisTimes.length).fill(null) as (any | null)[]
 
   const volNeutral = 'rgba(161,161,170,0.5)'
   // 量柱着色基准: 前一分钟 close; 第一根用昨收。
@@ -136,15 +192,32 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
     )
   }
 
-  // x 轴标签: 9:30, 10:30, 11:30/13:00, 14:00, 15:00
-  // 11:30(idx 120) 和 13:00(idx 121) 相邻会重叠, 合并为一个标签
-  const xAxisLabelMap: Record<number, string> = {
-    0: '9:30',
-    60: '10:30',
-    120: '11:30/13:00',
-    181: '14:00',
-    241: '15:00',
+  if (daySplitIndex != null && daySplitIndex > 0 && daySplitIndex < axisTimes.length) {
+    markLineData.push({
+      xAxis: daySplitIndex,
+      lineStyle: { color: ct.crosshair, type: 'dashed', width: 1, opacity: 0.65 },
+      label: {
+        show: true,
+        formatter: '夜盘 / 日盘',
+        position: 'insideEndTop',
+        color: ct.text,
+        fontSize: 9,
+        padding: [1, 4],
+      },
+      symbol: 'none',
+    })
   }
+
+  // x 轴标签: A股默认 9:30, 10:30, 11:30/13:00, 14:00, 15:00; 期货按 session_profile 动态生成
+  const xAxisLabelMap: Record<number, string> = assetType === 'futures'
+    ? buildFuturesXAxisLabels(axisTimes, daySplitIndex)
+    : {
+        0: '9:30',
+        60: '10:30',
+        120: '11:30/13:00',
+        181: '14:00',
+        241: '15:00',
+      }
   const xAxisLabelFormatter = (_value: string, idx: number) => {
     return xAxisLabelMap[idx] ?? ''
   }
@@ -184,7 +257,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
     xAxis: [
       {
         type: 'category',
-        data: FULL_DAY_TIMES,
+        data: axisTimes,
         boundaryGap: false,
         axisPointer: {
           show: true,
@@ -220,7 +293,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
       {
         type: 'category',
         gridIndex: 1,
-        data: FULL_DAY_TIMES,
+        data: axisTimes,
         boundaryGap: false,
         axisLine: { show: false },
         axisLabel: { show: false },
@@ -335,6 +408,9 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
 export function EChartsIntraday({
   data,
   assetType,
+  sessionProfile,
+  multiplier,
+  priceTick,
   height = 320,
   prevClose,
   date,
@@ -347,7 +423,15 @@ export function EChartsIntraday({
   showLimitLines = true,
   showAvgLine = true,
 }: Props) {
-  const digits = pricePrecision(assetType)
+  const digits = priceTick != null
+    ? pricePrecisionFromTick(priceTick)
+    : pricePrecision(assetType === 'futures' ? undefined : assetType)
+  const futuresAxis = useMemo(
+    () => (assetType === 'futures' ? generateFuturesSessionAxis(sessionProfile || 'DAY_COMMODITY') : null),
+    [assetType, sessionProfile],
+  )
+  const axisTimes = futuresAxis ? futuresAxis.times : FULL_DAY_TIMES
+  const daySplitIndex = futuresAxis ? futuresAxis.daySplitIndex : null
   const averageVisible = showAvgLine && assetType !== 'index'
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
@@ -368,7 +452,10 @@ export function EChartsIntraday({
   const [infoIdx, setInfoIdx] = useState(-1)
   const [yMode, setYMode] = useState<YMode>('adaptive')
   const ct = useChartTheme()
-  const avgPrices = useMemo(() => computeIntradayAverage(data, assetType), [data, assetType])
+  const avgPrices = useMemo(
+    () => computeIntradayAverage(data, assetType, multiplier),
+    [data, assetType, multiplier],
+  )
   const summary = useMemo(() => summarizeMinutes(data), [data])
 
   // 分时线颜色：基于最新价 vs 昨收
@@ -449,7 +536,7 @@ export function EChartsIntraday({
 
     if (data.length > 0) {
       // 构建全日索引 → 数据索引 的映射
-      const timeIndexMap = new Map(FULL_DAY_TIMES.map((t, i) => [t, i]))
+      const timeIndexMap = new Map(axisTimes.map((t, i) => [t, i]))
       const mapping = new Map<number, number>()
       for (let i = 0; i < data.length; i++) {
         const timeKey = formatMinuteTime(data[i].datetime)
@@ -460,12 +547,31 @@ export function EChartsIntraday({
       }
       fullDayToDataIdx.current = mapping
 
-      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType), true)
+      chart.setOption(
+        buildOption(
+          data,
+          prevClose,
+          avgPrices,
+          lineColor,
+          areaFill,
+          yMode,
+          ct,
+          priceLimit,
+          showLimitLines,
+          averageVisible,
+          priceLines,
+          assetType,
+          axisTimes,
+          daySplitIndex,
+          priceTick,
+        ),
+        true,
+      )
     } else {
       fullDayToDataIdx.current = new Map()
       chart.clear()
     }
-  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType])
+  }, [data, prevClose, height, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, averageVisible, priceLines, assetType, axisTimes, daySplitIndex, priceTick])
 
   useEffect(() => {
     return () => {

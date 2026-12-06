@@ -219,7 +219,7 @@ export function StockMultiDayIntradayChart({
       <Suspense fallback={<div className="text-xs text-muted py-4">正在加载图表…</div>}>
       <Chart
         {...(customChart ? { indicatorRevision: `${history.dataUpdatedAt}:${latest.dataUpdatedAt}` } : {})}
-        assetType={history.data?.asset_type ?? latest.data?.asset_type}
+        assetType={history.data?.asset_type ?? (latest.data?.asset_type === 'futures' ? undefined : latest.data?.asset_type)}
         {...(renderer === 'lightweight' ? {
           priceLimit: sessions.length === 1 && sessions[0].date === latest.data?.date ? latest.data?.price_limit ?? undefined : undefined,
         } : {})}

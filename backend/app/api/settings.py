@@ -670,6 +670,10 @@ def get_preferences() -> dict:
         "futures_daily_provider": preferences.get_futures_daily_provider(),
         "futures_minute_provider": preferences.get_futures_minute_provider(),
         "futures_realtime_provider": preferences.get_futures_realtime_provider(),
+        "futures_realtime_enabled": preferences.get_futures_realtime_enabled(),
+        "futures_realtime_interval": preferences.get_futures_realtime_interval(),
+        "futures_subscribe_main_contracts": preferences.get_futures_subscribe_main_contracts(),
+        "futures_subscribe_limit": preferences.get_futures_subscribe_limit(),
         "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
         "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
         "minute_batch_compress": preferences.get_minute_batch_compress(),
@@ -1151,6 +1155,37 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
         "futures_daily_provider": preferences.get_futures_daily_provider(),
         "futures_minute_provider": preferences.get_futures_minute_provider(),
         "futures_realtime_provider": preferences.get_futures_realtime_provider(),
+    }
+
+
+class FuturesRealtimePrefsIn(BaseModel):
+    enabled: bool | None = None
+    interval_s: float | None = Field(default=None, ge=1.0, le=60.0)
+    subscribe_main_contracts: bool | None = None
+    subscribe_limit: int | None = Field(default=None, ge=10, le=500)
+
+
+@router.put("/preferences/futures-realtime", dependencies=_MANAGE)
+def update_futures_realtime_prefs(req: FuturesRealtimePrefsIn, request: Request) -> dict:
+    """保存期货实时行情独立偏好，并立即通知 QuoteService 应用配置。"""
+    from app.services import preferences
+
+    saved = preferences.set_futures_realtime_prefs(
+        enabled=req.enabled,
+        interval_s=req.interval_s,
+        subscribe_main_contracts=req.subscribe_main_contracts,
+        subscribe_limit=req.subscribe_limit,
+    )
+    qs = getattr(request.app.state, "quote_service", None)
+    status = None
+    if qs is not None and hasattr(qs, "apply_futures_config"):
+        qs.apply_futures_config()
+        if hasattr(qs, "futures_status"):
+            status = qs.futures_status()
+    return {
+        "ok": True,
+        **saved,
+        "status": status,
     }
 
 

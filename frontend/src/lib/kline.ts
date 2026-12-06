@@ -17,10 +17,11 @@ export function klineDailyQueryOptions(
   symbol: string,
   dateRange: { start: string; end: string },
   extColumns?: string,
+  adjust?: 'raw' | 'back_diff' | 'back_ratio',
 ) {
   return {
-    queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineDaily(symbol, undefined, dateRange, extColumns, signal),
+    queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns, adjust),
+    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineDaily(symbol, undefined, dateRange, extColumns, signal, adjust),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
@@ -126,6 +127,13 @@ export function minuteRefetchInterval(ms?: number) {
     if (ms == null) return false
     const d = query.state.data
     if (!d) return ms
+    if (d.asset_type === 'futures') {
+      // 期货含夜盘(21:00-02:30)，跳过 A 股 15:00/15:30 停表规则；仅看历史交易日时停表
+      if (typeof d.active_trading_date === 'string' && typeof d.date === 'string' && d.date < d.active_trading_date) {
+        return false
+      }
+      return ms
+    }
     if (d.source === 'none') return false
     if (typeof d.date === 'string' && d.date < cnToday()) return false
     const closeBarArrived = (d.rows ?? []).some((r: { datetime?: string }) => rowMinute(r) >= CLOSE_MINUTE)

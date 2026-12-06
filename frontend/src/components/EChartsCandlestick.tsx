@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback, useMemo } from 'react'
 import { chartTheme, getTheme, useTheme } from '@/lib/theme'
 import { fmtPct, pricePrecision } from '@/lib/format'
+import { pricePrecisionFromTick } from '@/lib/intraday-chart'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
 
@@ -19,12 +20,24 @@ export interface SubChartDef {
   label: string
   /** 子图固定高度 px */
   height: number
-  /** 构建 series 数组 */
-  buildSeries: (data: OHLC[], context: SubChartContext) => any[]
+  futuresOnly?: boolean
+  /** 构建 series 数组（可选 yAxisSlot: 'left' | 'right' 绑定双轴副图） */
+  buildSeries: (data: OHLC[], context: SubChartContext) => Array<Record<string, any> & { yAxisSlot?: 'left' | 'right' }>
   /** 构建信息栏文字 (当前数据行 -> 显示内容) */
   buildInfo: (d: OHLC | null) => { label: string; color: string; value: string }[]
-  /** Y 轴特殊配置 */
+  /** Y 轴特殊配置（左轴） */
   yAxisConfig?: Record<string, any>
+  /** 可选右 Y 轴配置（用于持仓量 OI + 日增仓双轴副图） */
+  rightYAxisConfig?: Record<string, any>
+}
+
+function fmtSignedVol(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  const sign = v > 0 ? '+' : v < 0 ? '-' : ''
+  const abs = Math.abs(v)
+  if (abs >= 1e8) return `${sign}${(abs / 1e8).toFixed(2)}亿`
+  if (abs >= 1e4) return `${sign}${(abs / 1e4).toFixed(1)}万`
+  return `${sign}${Math.round(abs)}`
 }
 
 // ===== 成交量 N 日均量 =====
@@ -101,6 +114,68 @@ export const SUB_CHARTS: SubChartDef[] = [
   },
   {
     ...SUB_CHART_META[1],
+    yAxisConfig: {
+      scale: true,
+      splitNumber: 2,
+      axisLabel: {
+        show: true,
+        fontSize: 9,
+        fontFamily: 'JetBrains Mono, monospace',
+        formatter: (v: number) => fmtVol(v),
+      },
+    },
+    rightYAxisConfig: {
+      splitNumber: 2,
+      axisLabel: {
+        show: true,
+        fontSize: 9,
+        fontFamily: 'JetBrains Mono, monospace',
+        formatter: (v: number) => fmtSignedVol(v),
+      },
+    },
+    buildSeries: (data) => [
+      {
+        name: '日增仓',
+        type: 'bar',
+        yAxisSlot: 'right',
+        barMaxWidth: 6,
+        animation: false,
+        data: data.map(d => {
+          const v = d.oi_change
+          if (v == null) return '-'
+          return {
+            value: Number(v),
+            itemStyle: {
+              color: Number(v) >= 0 ? 'rgba(239, 68, 68, 0.55)' : 'rgba(34, 197, 94, 0.55)',
+            },
+          }
+        }),
+      },
+      {
+        name: '持仓量',
+        type: 'line',
+        yAxisSlot: 'left',
+        showSymbol: false,
+        animation: false,
+        lineStyle: { width: 1.5, color: '#F59E0B' },
+        itemStyle: { color: '#F59E0B' },
+        data: data.map(d => (d.open_interest != null ? Number(d.open_interest) : '-')),
+      },
+    ],
+    buildInfo: (d) => {
+      if (!d) return []
+      return [
+        { label: '持仓', color: '#F59E0B', value: fmtVol(d.open_interest) },
+        {
+          label: '增仓',
+          color: d.oi_change != null && d.oi_change >= 0 ? '#C74040' : '#2D9B65',
+          value: fmtSignedVol(d.oi_change),
+        },
+      ]
+    },
+  },
+  {
+    ...SUB_CHART_META[2],
     buildSeries: (data) => [
       {
         name: 'DIF',
@@ -143,7 +218,7 @@ export const SUB_CHARTS: SubChartDef[] = [
     },
   },
   {
-    ...SUB_CHART_META[2],
+    ...SUB_CHART_META[3],
     yAxisConfig: { min: 0, max: 100 },
     buildSeries: (data) => [
       {
@@ -181,7 +256,7 @@ export const SUB_CHARTS: SubChartDef[] = [
     },
   },
   {
-    ...SUB_CHART_META[3],
+    ...SUB_CHART_META[4],
     buildSeries: (data) => [
       {
         name: 'K',
@@ -669,7 +744,7 @@ function buildOption(
   activeSubDefs.forEach((def, i) => {
     const gridIdx = i + 1
     const xAxisIdx = i + 1
-    const yAxisIdx = i + 1
+    const leftYAxisIdx = yAxes.length
 
     const chartTop = curTop + INFO_BAR_H
     grids.push({
@@ -691,7 +766,6 @@ function buildOption(
     const isFixedRange = !!def.yAxisConfig
     yAxes.push({
       scale: !isFixedRange,
-      ...(isFixedRange ? def.yAxisConfig : {}),
       gridIndex: gridIdx,
       splitNumber: 2,
       axisLine: { show: false }, axisTick: { show: false },
@@ -700,13 +774,36 @@ function buildOption(
         show: true, color: CT().text, fontSize: 9,
         fontFamily: 'JetBrains Mono, monospace',
       },
+      ...(isFixedRange ? def.yAxisConfig : {}),
     })
+
+    let rightYAxisIdx = leftYAxisIdx
+    if (def.rightYAxisConfig) {
+      rightYAxisIdx = yAxes.length
+      yAxes.push({
+        gridIndex: gridIdx,
+        position: 'right',
+        splitNumber: 2,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { show: false },
+        axisLabel: {
+          show: true, color: CT().text, fontSize: 9,
+          fontFamily: 'JetBrains Mono, monospace',
+        },
+        ...def.rightYAxisConfig,
+      })
+    }
 
     xAxisIndices.push(xAxisIdx)
 
     const subSeries = def.buildSeries(data, { compact, volumeCompare })
-    subSeries.forEach((s: any) => {
-      series.push({ ...s, xAxisIndex: xAxisIdx, yAxisIndex: yAxisIdx })
+    subSeries.forEach(({ yAxisSlot, ...s }) => {
+      series.push({
+        ...s,
+        xAxisIndex: xAxisIdx,
+        yAxisIndex: yAxisSlot === 'right' ? rightYAxisIdx : leftYAxisIdx,
+      })
     })
 
     curTop += INFO_BAR_H + def.height + SUB_GAP_PX
@@ -757,6 +854,7 @@ function buildOption(
 export function EChartsCandlestick({
   data,
   assetType,
+  priceTick,
   markers,
   ranges,
   priceLines,
@@ -775,7 +873,9 @@ export function EChartsCandlestick({
   volumeCompare = { enabled: true, days: 1 },
   addedDate,
 }: Props) {
-  const digits = pricePrecision(assetType)
+  const digits = priceTick != null
+    ? pricePrecisionFromTick(priceTick)
+    : pricePrecision(assetType === 'futures' ? undefined : assetType)
   const hoverSurfaceRef = useRef<HTMLDivElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)

@@ -123,6 +123,7 @@ class QuoteSubscriber:
         self._max_alerts = max_alerts
         self._max_reviews = max_reviews
         self._quote_updated = False
+        self._futures_quote_updated = False
         self._strategy_results_updated = False
         self._depth_updated = False
         self._daily_integrity_updated: bool | None = None
@@ -163,6 +164,7 @@ class QuoteSubscriber:
         with self._lock:
             out = {
                 "quote_updated": self._quote_updated,
+                "futures_quote_updated": self._futures_quote_updated,
                 "strategy_results_updated": self._strategy_results_updated,
                 "depth_updated": self._depth_updated,
                 "alerts": self._alerts,
@@ -175,6 +177,7 @@ class QuoteSubscriber:
             self._data_updated.clear()
             self._daily_integrity_updated = None
             self._quote_updated = False
+            self._futures_quote_updated = False
             self._strategy_results_updated = False
             self._depth_updated = False
             self._alerts = []
@@ -202,6 +205,7 @@ class QuoteSubscriber:
             self._alerts = []
             if (
                 not self._quote_updated
+                and not self._futures_quote_updated
                 and not self._strategy_results_updated
                 and not self._depth_updated
                 and self._daily_integrity_updated is None
@@ -213,6 +217,11 @@ class QuoteSubscriber:
     def notify_quote(self) -> None:
         with self._lock:
             self._quote_updated = True
+            self._notify()
+
+    def notify_futures_quote(self) -> None:
+        with self._lock:
+            self._futures_quote_updated = True
             self._notify()
 
     def notify_daily_integrity(self, data_changed: bool) -> None:
@@ -310,6 +319,7 @@ class QuoteService:
         # A process identity prevents revision collisions after a server restart.
         self._stream_id = str(time.time_ns())
         self._quote_revision = 0
+        self._futures_quote_revision = 0
         self._strategy_revision = 0
         self._data_revisions = {"daily": 0, "minute": 0}
         self._strategy_monitor = None            # 延迟注入
@@ -351,8 +361,14 @@ class QuoteService:
         self._volume_delta: dict[str, tuple[float, float]] = {}
         self._volume_delta_span_s: float = 0.0
         self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
+        from app.services.futures_quote_worker import FuturesQuoteWorker
         from app.services.quote_demand import QuoteDemand
         self._quote_demand = QuoteDemand()
+        self._futures_worker = FuturesQuoteWorker(
+            get_repo=lambda: self._repo,
+            quote_demand=self._quote_demand,
+            on_updated=self._broadcast_futures_quote_updated,
+        )
 
     # ================================================================
     # 生命周期
@@ -385,6 +401,7 @@ class QuoteService:
         if thread:
             thread.join(timeout=10)
         self._etf_history_cache = None
+        self._futures_worker.stop()
         # 此处不持久化关闭: lifespan shutdown (容器停止/重启) 也调用 stop,
         # 持久化 False 会让每次重启后实时行情都变关闭、需手动再开。
         # 持久化语义归 disable() (用户主动关闭)。
@@ -463,6 +480,7 @@ class QuoteService:
         也不启动,并同步 preferences 为关闭(避免 UI 误显示已开启)。
         """
         from app.services import preferences
+        self.apply_futures_config()
         if not self.is_realtime_allowed():
             if preferences.get_realtime_quotes_enabled():
                 self._save_enabled(False)
@@ -534,6 +552,28 @@ class QuoteService:
             self._quote_revision += 1
         for sub in self._snapshot_subscribers():
             sub.notify_quote()
+
+    def _broadcast_futures_quote_updated(self) -> None:
+        with self._lock:
+            self._futures_quote_revision += 1
+        for sub in self._snapshot_subscribers():
+            sub.notify_futures_quote()
+
+    def futures_quote_revision(self) -> int:
+        with self._lock:
+            return self._futures_quote_revision
+
+    def futures_status(self) -> dict:
+        return self._futures_worker.status()
+
+    def apply_futures_config(self) -> None:
+        self._futures_worker.apply_config()
+
+    def get_futures_latest_quotes(self) -> dict:
+        return self._futures_worker.get_latest_quotes()
+
+    def get_futures_latest_quote(self, symbol: str) -> dict | None:
+        return self._futures_worker.get_latest_quote(symbol)
 
     def notify_strategy_results_updated(self) -> None:
         """策略监控完成实时结果更新后调用，仅刷新策略页结果缓存。"""

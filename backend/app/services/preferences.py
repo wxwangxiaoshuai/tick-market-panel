@@ -541,6 +541,75 @@ def get_futures_realtime_provider() -> str:
     return _validated_optional_provider(provider, "futures_realtime_provider")
 
 
+_FUTURES_REALTIME_INTERVAL_MIN = 1.0
+_FUTURES_REALTIME_INTERVAL_MAX = 60.0
+_FUTURES_SUBSCRIBE_LIMIT_MIN = 10
+_FUTURES_SUBSCRIBE_LIMIT_MAX = 500
+
+
+def get_futures_realtime_enabled() -> bool:
+    """期货实时行情独立总开关（与 A 股 realtime_quotes_enabled 解耦）。默认 False。"""
+    return bool(load().get("futures_realtime_enabled", False))
+
+
+def get_futures_realtime_interval() -> float:
+    """期货实时轮询间隔（秒）。默认 3.0，范围 [1.0, 60.0]。"""
+    raw = load().get("futures_realtime_interval", 3.0)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = 3.0
+    return max(_FUTURES_REALTIME_INTERVAL_MIN, min(_FUTURES_REALTIME_INTERVAL_MAX, val))
+
+
+def get_futures_subscribe_main_contracts() -> bool:
+    """是否将主力连续合约（888）纳入期货实时订阅池第三层。默认 True。"""
+    return bool(load().get("futures_subscribe_main_contracts", True))
+
+
+def get_futures_subscribe_limit() -> int:
+    """期货实时订阅池上限。默认 120，范围 [10, 500]。"""
+    raw = load().get("futures_subscribe_limit", 120)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = 120
+    return max(_FUTURES_SUBSCRIBE_LIMIT_MIN, min(_FUTURES_SUBSCRIBE_LIMIT_MAX, val))
+
+
+def set_futures_realtime_prefs(
+    *,
+    enabled: bool | None = None,
+    interval_s: float | None = None,
+    subscribe_main_contracts: bool | None = None,
+    subscribe_limit: int | None = None,
+) -> dict:
+    """原子合并保存期货实时偏好设置，返回更新后的 4 项值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["futures_realtime_enabled"] = bool(enabled)
+    if interval_s is not None:
+        updates["futures_realtime_interval"] = max(
+            _FUTURES_REALTIME_INTERVAL_MIN,
+            min(_FUTURES_REALTIME_INTERVAL_MAX, float(interval_s)),
+        )
+    if subscribe_main_contracts is not None:
+        updates["futures_subscribe_main_contracts"] = bool(subscribe_main_contracts)
+    if subscribe_limit is not None:
+        updates["futures_subscribe_limit"] = max(
+            _FUTURES_SUBSCRIBE_LIMIT_MIN,
+            min(_FUTURES_SUBSCRIBE_LIMIT_MAX, int(subscribe_limit)),
+        )
+    if updates:
+        save(updates)
+    return {
+        "futures_realtime_enabled": get_futures_realtime_enabled(),
+        "futures_realtime_interval": get_futures_realtime_interval(),
+        "futures_subscribe_main_contracts": get_futures_subscribe_main_contracts(),
+        "futures_subscribe_limit": get_futures_subscribe_limit(),
+    }
+
+
 # ===== 盘后管道拉取内容开关 (A股 / ETF / 指数 独立控制) =====
 
 def get_pipeline_pull_a_share() -> bool:

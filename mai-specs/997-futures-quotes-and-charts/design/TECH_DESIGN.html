@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN" data-generated-by="my-render-design-html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>期货夜盘实时行情、指标流水线与看盘视图 技术方案</title>
+  <link rel="stylesheet" href="../../_design/review-base.css">
+  <link rel="stylesheet" href="../../_design/project-theme.css">
+  <script defer src="../../_design/review-runtime.js"></script>
+</head>
+<body data-layout="sidebar">
+  <header class="doc-topbar">
+    <div class="brand-id">
+      <img src="../../../frontend/public/favicon.svg" alt="Tick Stock Panel" width="22" height="22">
+      <span>Tick Stock Panel · 技术方案审阅</span>
+    </div>
+    <div class="topbar-right">
+      <nav class="doc-nav" data-toc aria-label="章节导航">
+        <a href="#architecture">整体架构</a>
+        <a href="#data-structure">数据结构</a>
+        <a href="#data-flow">实时数据流</a>
+        <a href="#modules">模块与接口</a>
+        <a href="#code-design">变更与代码</a>
+        <a href="#summary">方案小结</a>
+      </nav>
+    </div>
+  </header>
+  <div class="doc-shell">
+    <main id="main-content">
+      <section class="hero" aria-labelledby="doc-title">
+        <div>
+          <h1 id="doc-title">期货夜盘实时行情、指标流水线与看盘视图</h1>
+          <p class="hero-lead">以独立期货轮询线程、夜盘会话状态机、昨结算价指标流水线与动态夜盘分时/OI 副图打通 L3 原生看盘闭环，同时确保 A 股/ETF/指数零回归。</p>
+        </div>
+        <figure class="hero-graphic">
+          <div class="svg-stage">
+            <svg viewBox="0 0 640 240" role="img" aria-label="期货夜盘实时行情到看盘视图核心架构关系">
+              <defs>
+                <marker id="arrow-brand" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--doc-brand, #2563eb)"/>
+                </marker>
+              </defs>
+              <rect x="14" y="18" width="170" height="86" rx="10" fill="none" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6"/>
+              <text x="99" y="44" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-text, #111)">夜盘状态机 &amp; 订阅池</text>
+              <text x="99" y="66" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">聚焦 &gt; 自选 &gt; 主力 888</text>
+              <text x="99" y="84" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">23:00 / 01:00 阶梯收缩</text>
+
+              <rect x="234" y="18" width="172" height="86" rx="10" fill="none" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6"/>
+              <text x="320" y="44" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-text, #111)">FuturesQuoteWorker</text>
+              <text x="320" y="66" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">按 trading_date 跨日隔离</text>
+              <text x="320" y="84" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">盘中 settlement = null</text>
+
+              <rect x="454" y="18" width="172" height="86" rx="10" fill="none" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6"/>
+              <text x="540" y="44" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-text, #111)">期货 Enriched 流水线</text>
+              <text x="540" y="66" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">昨结涨跌停 floor / ceil</text>
+              <text x="540" y="84" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">oi_change · 跳过换手率</text>
+
+              <rect x="14" y="144" width="286" height="78" rx="10" fill="none" stroke="var(--doc-border, #94a3b8)" stroke-width="1.5" stroke-dasharray="4 3"/>
+              <text x="157" y="170" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-text, #111)">SSE 精准通道 · futures_quotes_updated</text>
+              <text x="157" y="192" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">复用 /api/intraday/stream · 与 A 股事件零干扰</text>
+              <text x="157" y="209" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">异常保留旧快照 · 不静默跨源回退</text>
+
+              <rect x="340" y="144" width="286" height="78" rx="10" fill="none" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6"/>
+              <text x="483" y="170" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-text, #111)">前端期货看盘视图（ECharts）</text>
+              <text x="483" y="192" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">资产切换 · 动态夜盘轴 &amp; 乘数均价线</text>
+              <text x="483" y="209" text-anchor="middle" font-size="11" fill="var(--doc-muted, #666)">OI+增仓双轴副图 · 888 主连复权 · 合约信息栏</text>
+
+              <line x1="184" y1="61" x2="230" y2="61" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6" marker-end="url(#arrow-brand)"/>
+              <line x1="406" y1="61" x2="450" y2="61" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6" marker-end="url(#arrow-brand)"/>
+              <path d="M 540 104 L 540 124 L 157 124 L 157 140" fill="none" stroke="var(--doc-brand, #2563eb)" stroke-width="1.5" marker-end="url(#arrow-brand)"/>
+              <line x1="300" y1="183" x2="336" y2="183" stroke="var(--doc-brand, #2563eb)" stroke-width="1.6" marker-end="url(#arrow-brand)"/>
+            </svg>
+          </div>
+          <figcaption>后端独立期货轮询与增量指标计算通过独立 SSE 事件驱动前端看盘视图，与 A 股链路严格隔离</figcaption>
+        </figure>
+      </section>
+
+      <div class="sections-flow">
+        <section id="architecture">
+          <h2><span data-icon="architecture" aria-hidden="true"></span>设计原则与整体架构</h2>
+          <ul>
+            <li><strong>复用优先</strong>：直接复用 F1 域模型（<code>symbols.py</code> / <code>sessions.py</code> / <code>specs.py</code> / <code>rollover.py</code>）、期货 Parquet/DuckDB 分区、现有 <code>PUT/DELETE /api/intraday/subscriptions/{client_id}</code> 租约与 <code>/api/intraday/stream</code> 长连接。</li>
+            <li><strong>A 股零回归隔离</strong>：期货轮询独立为 <code>FuturesQuoteWorker</code>（独立线程、锁与偏好），指标计算独立为 <code>futures_pipeline.py</code>，前端看盘弹窗期货使用 <code>renderer="echarts"</code>，股票/ETF 维持 <code>lightweight</code> 路径不变。</li>
+            <li><strong>金融口径硬约束</strong>：昨结算价基准、按手计量、<code>cum_amount / (cum_volume * multiplier)</code> 均价线、盘中 <code>settlement_price</code> 强制 <code>null</code>、夜盘按 <code>trading_date</code> 隔离写盘、零品种硬编码、禁止静默跨源回退。</li>
+          </ul>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>前后端模块边界与依赖关系</figcaption>
+            <details>
+              <summary>查看图源</summary>
+              <pre data-mermaid>flowchart TB
+  accTitle: 期货实时行情与看盘视图整体架构
+  subgraph BE["后端（FastAPI + Polars + Parquet/DuckDB）"]
+    Pref["preferences.py&lt;br/&gt;4 项期货实时偏好"]
+    Demand["QuoteDemand&lt;br/&gt;租约放行与资产隔离"]
+    Sess["futures/sessions.py&lt;br/&gt;活跃时段与阶梯收缩"]
+    Worker["FuturesQuoteWorker&lt;br/&gt;独立线程与内存快照"]
+    Pipe["indicators/futures_pipeline.py&lt;br/&gt;昨结涨跌停 + oi_change"]
+    Repo["KlineRepository&lt;br/&gt;futures 读路径分流"]
+    API["api/futures + kline + watchlist + settings"]
+    SSE["QuoteSubscriber&lt;br/&gt;futures_quotes_updated"]
+  end
+  subgraph FE["前端（React + TanStack Query + ECharts）"]
+    Stream["useQuoteStream.ts&lt;br/&gt;精准失效期货缓存"]
+    Panel["FuturesQuotesPanel.tsx&lt;br/&gt;Screener &amp; Watchlist 共用"]
+    InfoBar["FuturesInfoBar.tsx&lt;br/&gt;规格/涨跌停/到期高亮"]
+    ChartLib["intraday-chart.ts&lt;br/&gt;6 类时段轴与乘数均价"]
+    Charts["EChartsIntraday + EChartsCandlestick&lt;br/&gt;夜盘分界线 / OI 副图 / 888 复权"]
+  end
+  Pref --&gt; Worker
+  Demand --&gt; Worker
+  Sess --&gt; Worker
+  Worker --&gt; Pipe
+  Worker --&gt; Repo
+  Worker --&gt; SSE
+  Repo --&gt; API
+  Worker --&gt; API
+  SSE --&gt;|"/api/intraday/stream"| Stream
+  Stream --&gt; Panel
+  Stream --&gt; Charts
+  API --&gt; Panel
+  API --&gt; InfoBar
+  API --&gt; Charts
+  ChartLib --&gt; Charts</pre>
+            </details>
+          </figure>
+        </section>
+
+        <section id="data-structure">
+          <h2><span data-icon="database" aria-hidden="true"></span>数据结构与存储边界</h2>
+          <p>全部期货行情存储沿用 F1 已定义的 Parquet Schema 与 DuckDB 视图，不修改既有期货表结构，仅对 <code>watchlist.parquet</code> 与 <code>preferences.json</code> 做向后兼容增量扩展：</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>存储/结构</th>
+                  <th>变更类型</th>
+                  <th>关键字段与语义</th>
+                  <th>兼容性与不变量</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>kline_futures_daily</code> / <code>_enriched</code></td>
+                  <td>复用</td>
+                  <td><code>symbol, date(trading_date), open/high/low/close, volume(手), amount, open_interest(手), settlement_price, pre_settlement, oi_change, limit_up_price, limit_down_price</code></td>
+                  <td>盘中实时写入强制 <code>settlement_price=null</code>；周五夜盘写下周一分区，严禁覆盖周五日K</td>
+                </tr>
+                <tr>
+                  <td><code>watchlist.parquet</code></td>
+                  <td>扩展 1 列</td>
+                  <td>新增可选列 <code>asset_type: Utf8</code>（期货显式持久化 <code>"futures"</code>，旧数据非期货为 <code>null</code>）</td>
+                  <td>读旧文件缺失该列时按 <code>is_futures_symbol</code> 自动补齐，无需数据迁移</td>
+                </tr>
+                <tr>
+                  <td><code>preferences.json</code></td>
+                  <td>新增 4 键</td>
+                  <td><code>futures_realtime_enabled</code>(false)、<code>futures_realtime_interval</code>(3.0s)、<code>futures_subscribe_main_contracts</code>(true)、<code>futures_subscribe_limit</code>(120)</td>
+                  <td>与 A 股 <code>realtime_quotes_enabled</code> 完全解耦，旧配置安全默认关闭</td>
+                </tr>
+                <tr>
+                  <td><code>FuturesQuoteWorker</code> 内存快照</td>
+                  <td>新增</td>
+                  <td><code>_latest_quotes</code>（原子替换引用）+ <code>_prev_day_cache</code>（按 <code>trading_date</code> 缓存昨收与昨持仓）</td>
+                  <td>避免轮询热路径每轮扫盘，单轮 120 合约增量计算控制在 200ms 内</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="data-flow">
+          <h2><span data-icon="flow" aria-hidden="true"></span>夜盘实时轮询与失败恢复流程</h2>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>期货实时轮询状态流转、跨日写盘与故障降级路径</figcaption>
+            <details>
+              <summary>查看图源</summary>
+              <pre data-mermaid>flowchart LR
+  accTitle: 期货实时轮询与失败恢复流程
+  A["独立线程唤醒"] --&gt; B{"校验 futures_realtime 路由源"}
+  B --&gt;|"未配置/不可用"| C["状态 unavailable&lt;br/&gt;不静默切源"]
+  B --&gt;|"可用"| D{"active_profiles_at(now_bj)"}
+  D --&gt;|"closed 休盘"| E["强制 flush 待写分区&lt;br/&gt;计算 next_open 并挂起"]
+  D --&gt;|"day_trading / night_trading"| F["三层去重订阅池&lt;br/&gt;聚焦 &gt; 自选 &gt; 主力 888&lt;br/&gt;按活跃时段过滤并截断"]
+  F --&gt; G["锁外调用 provider.get_futures_realtime"]
+  G --&gt;|"异常/超时/None"| H["保留上次有效内存快照&lt;br/&gt;状态 degraded + 脱敏原因"]
+  G --&gt;|"成功"| I["清洗脏行 + resolve_trading_date&lt;br/&gt;强制 settlement_price=None"]
+  I --&gt; J["增量计算 futures_enriched&lt;br/&gt;join 内存 _prev_day_cache"]
+  J --&gt; K["原子替换内存快照&lt;br/&gt;节流落盘当日分区"]
+  K --&gt; L["广播 SSE futures_quotes_updated&lt;br/&gt;前端精准失效无闪烁刷新"]</pre>
+            </details>
+          </figure>
+        </section>
+
+        <section id="modules">
+          <h2><span data-icon="module" aria-hidden="true"></span>关键模块、接口与取舍</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>端点 / 模块</th>
+                  <th>职责与核心契约</th>
+                  <th>边界与降级处理</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>GET /api/futures/quotes</code></td>
+                  <td>合并合约维表、最新 <code>enriched</code>、实时内存快照与主力映射，支持 <code>exchange</code> / <code>scope=main|all</code> / <code>watchlist_only</code></td>
+                  <td><code>change_pct</code> 内部小数制；<code>pre_settlement</code> 缺失时降级昨收并返回 <code>pre_settlement_degraded=true</code></td>
+                </tr>
+                <tr>
+                  <td><code>GET /api/futures/contract/{symbol}</code></td>
+                  <td>单合约完整信息栏数据（规格、涨跌停、持仓量、增仓、主力映射、<code>days_to_expire</code>、<code>active_trading_date</code>、<code>has_rollover</code>）</td>
+                  <td>看盘弹窗一次请求加载避免 N+1；连续合约 <code>days_to_expire=null</code></td>
+                </tr>
+                <tr>
+                  <td><code>GET /api/futures/realtime/status</code><br><code>PUT /api/settings/preferences/futures-realtime</code></td>
+                  <td>查询期货轮询状态（含 <code>session_state</code> / <code>subscribed_count</code> / <code>truncated</code> / <code>degraded_reason</code>）与独立偏好配置（写端点挂载 <code>dependencies=_MANAGE</code>）</td>
+                  <td>参数越界返回 422；修改立即驱动 <code>FuturesQuoteWorker</code> 启停/调频</td>
+                </tr>
+                <tr>
+                  <td><code>GET /api/kline/daily</code> &amp; <code>/minute</code></td>
+                  <td>日 K 扩展查询右界至 <code>active_trading_date</code>，<code>888</code> 主连复权后即时计算 MA/MACD/RSI/KDJ/BOLL；分时缺省日期取 <code>resolve_active_trading_date</code> 并返回 <code>session_profile</code> / <code>multiplier</code> / <code>price_tick</code></td>
+                  <td>无换月表自动回退 <code>raw</code> 并置 <code>adjust_fallback=true</code>；非期货路径 100% 不变</td>
+                </tr>
+                <tr>
+                  <td><code>FuturesQuotesPanel.tsx</code> &amp; <code>FuturesInfoBar.tsx</code></td>
+                  <td><code>Screener</code> 与 <code>Watchlist</code> 共用期货报价/筛选/状态条；看盘弹窗顶部展示合约规格与 ≤15 交易日到期高亮</td>
+                  <td>隐藏股票换手率/连板列；切换复权保留旧图不白屏；1440px / 390px 响应式适配</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="code-design">
+          <h2><span data-icon="code" aria-hidden="true"></span>变更清单与核心代码设计</h2>
+          <pre><code class="language-diff">! backend/app/futures/sessions.py               # 新增 build_unbounded_trading_day_fn / is_profile_active_at / active_profiles_at / next_open_label / resolve_active_trading_date
++ backend/app/indicators/futures_pipeline.py    # 昨结算价涨跌停(floor/ceil+容差)、oi_change、跳过换手率与增量计算
+! backend/app/indicators/pipeline.py            # recompute_daily_symbols 增加 asset_type="futures" 显式分流
+! backend/app/services/preferences.py           # 新增 4 项独立期货实时偏好
+! backend/app/services/quote_demand.py          # 放行合法期货代码，新增 focus_futures_symbols() 并隔离 A 股 symbols()
++ backend/app/services/futures_quote_worker.py  # 独立期货轮询线程、三层订阅池截断、增量写盘与异常隔离
+! backend/app/services/quote_service.py         # 组合 FuturesQuoteWorker 与 SSE futures_quotes_updated 通道
+! backend/app/services/watchlist.py             # 向后兼容扩展 asset_type 列，新增 list_futures_symbols()
+! backend/app/repository.py                     # resolve_asset_type / get_*_asset 补齐 futures 分支
+! backend/app/api/{futures,kline,watchlist,intraday,settings}.py  # 期货报价/合约/状态端点、主连复权、活跃分时日与 SSE 推送
+! frontend/src/lib/{intraday-chart,kline,api,queryKeys,useQuoteStream}.ts # 6 类时段轴、乘数均价、夜盘分时轮询放行、独立 SSE 监听与夜盘尾部合并
++ frontend/src/components/FuturesQuotesPanel.tsx # Screener &amp; Watchlist 共用期货状态条、筛选栏与报价表
++ frontend/src/components/FuturesInfoBar.tsx     # 看盘弹窗顶部合约规格与到期高亮栏
+! frontend/src/components/{EChartsIntraday,EChartsCandlestick,StockDailyKChart,StockPreviewDialogContent,StockPanel,StockIntradayChart}.tsx
+! frontend/src/pages/{Screener,Watchlist}.tsx    # 顶栏资产类型切换器接入「期货」</code></pre>
+
+          <div data-tabs>
+            <div data-tab="夜盘状态机（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/futures/sessions.py
+def is_profile_active_at(dt: datetime, profile: SessionProfile | str, *, trading_days=None, is_trading_day_fn=None) -&gt; bool:
+    bj = ensure_beijing_naive(dt)
+    prof = SessionProfile(profile)
+    checker = _build_trading_day_checker(trading_days, is_trading_day_fn)
+    t, cal = bj.time(), bj.date()
+    for win in SESSION_TEMPLATES[prof]:
+        if not win.is_night:
+            if checker(cal) and _in_window(t, win.start, win.end):
+                return True
+        elif win.start &gt;= NIGHT_START_CUTOFF:
+            if has_night_session_on(cal, prof, is_trading_day_fn=checker) and _in_window(t, win.start, win.end):
+                return True
+        else:
+            prev_cal = cal - timedelta(days=1)
+            if has_night_session_on(prev_cal, prof, is_trading_day_fn=checker) and _in_window(t, win.start, win.end):
+                return True
+    return False</code></pre>
+            </div>
+            <div data-tab="期货涨跌停与增仓（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/indicators/futures_pipeline.py
+_EPS = 1e-9
+limit_up = (
+    pl.when(valid_limit)
+    .then(((base_price * (1.0 + pl.col("limit_ratio")) / pl.col("price_tick")) + _EPS).floor() * pl.col("price_tick"))
+    .otherwise(pl.lit(None, dtype=pl.Float64)).round(8).alias("limit_up_price")
+)
+limit_down = (
+    pl.when(valid_limit)
+    .then(((base_price * (1.0 - pl.col("limit_ratio")) / pl.col("price_tick")) - _EPS).ceil() * pl.col("price_tick"))
+    .otherwise(pl.lit(None, dtype=pl.Float64)).round(8).alias("limit_down_price")
+)
+oi_change = (
+    pl.when(pl.col("open_interest").is_not_null() &amp; pl.col("prev_open_interest").is_not_null())
+    .then(pl.col("open_interest") - pl.col("prev_open_interest"))
+    .otherwise(pl.lit(None, dtype=pl.Float64)).alias("oi_change")
+)</code></pre>
+            </div>
+            <div data-tab="动态分时轴与乘数均价（拟议代码）">
+              <pre><code class="language-typescript">// 拟议代码：frontend/src/lib/intraday-chart.ts
+export function computeIntradayAverage(
+  data: MinuteKlineRow[],
+  assetType?: 'stock' | 'etf' | 'index' | 'futures',
+  multiplier?: number | null,
+): (number | null)[] {
+  if (assetType === 'index') return data.map(() =&gt; null)
+  if (assetType === 'futures') {
+    if (multiplier == null || !Number.isFinite(multiplier) || multiplier &lt;= 0) return data.map(() =&gt; null)
+    const allAmountValid = data.every(r =&gt; r.amount != null &amp;&amp; Number.isFinite(r.amount) &amp;&amp; r.amount &gt;= 0)
+    if (!allAmountValid) return data.map(() =&gt; null)
+    let cumVol = 0, cumAmt = 0
+    return data.map(r =&gt; {
+      cumVol += r.volume
+      cumAmt += r.amount as number
+      return cumVol &gt; 0 ? cumAmt / (cumVol * multiplier) : null
+    })
+  }
+  // 股票 / ETF 保持既有 volume * 100 逻辑零变更
+}</code></pre>
+            </div>
+          </div>
+          <p>完整代码骨架与审查问题清单见同目录附录 <a href="CODE_DESIGN.md">CODE_DESIGN.md</a>。</p>
+        </section>
+
+        <section id="summary">
+          <h2><span data-icon="summary" aria-hidden="true"></span>方案小结</h2>
+          <p>本方案通过独立 <code>FuturesQuoteWorker</code>、<code>futures_pipeline.py</code> 与独立 SSE 事件 <code>futures_quotes_updated</code>，在不侵入 A 股轮询、缓存与 Lightweight 图表链路的前提下，完整打通了期货夜盘/日盘实时轮询、昨结算价涨跌停与持仓量增量计算，以及基于 ECharts 的动态夜盘分时轴、OI 双轴副图与主连换月复权看盘闭环。</p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

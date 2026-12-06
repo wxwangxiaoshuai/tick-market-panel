@@ -1,7 +1,9 @@
-import { lazy, Suspense, useCallback, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { type KlineRow } from '@/lib/api'
+import { type FuturesAdjustMode, type KlineRow } from '@/lib/api'
 import { klineDailyQueryOptions, klineDateRange } from '@/lib/kline'
+import { isFuturesMainSymbol, isFuturesSymbol } from '@/lib/intraday-chart'
+import { toast } from '@/components/Toast'
 import { storage } from '@/lib/storage'
 import type { ChartMarker, ChartPriceLine, ChartRange, ChartRenderer, DailyMarkerStyle, OHLC, VolumeCompareConfig } from '@/lib/chart-types'
 import { DEFAULT_VOLUME_COMPARE, normalizeVolumeCompare, OVERLAY_INDICATORS, SUB_CHART_META } from '@/lib/chart-indicators'
@@ -71,6 +73,8 @@ export function toOHLC(rows: KlineRow[]): OHLC[] {
       kdj_j: r.kdj_j != null ? Number(r.kdj_j) : null,
       boll_upper: r.boll_upper != null ? Number(r.boll_upper) : null,
       boll_lower: r.boll_lower != null ? Number(r.boll_lower) : null,
+      open_interest: r.open_interest != null ? Number(r.open_interest) : null,
+      oi_change: r.oi_change != null ? Number(r.oi_change) : null,
     }))
 }
 
@@ -148,6 +152,12 @@ export function StockDailyKChart({
   addedDate,
 }: Props) {
   const [activeIndicators, setActiveIndicators] = useState<string[]>(['vol'])
+  const [adjust, setAdjust] = useState<FuturesAdjustMode>('raw')
+  const isFutures = isFuturesSymbol(symbol)
+  const isFuturesMain = isFuturesMainSymbol(symbol)
+  useEffect(() => {
+    setAdjust('raw')
+  }, [symbol])
   const [showMarkers, setShowMarkers] = useState(true)
   const [markerStyle, setMarkerStyle] = useState<DailyMarkerStyle>(() => {
     const saved = storage.stockDailyMarkerStyle.get('label')
@@ -161,7 +171,15 @@ export function StockDailyKChart({
   const dateRange = externalDateRange ?? getDefaultRange()
 
   // 查询配置统一来自 klineDailyQueryOptions, 与 StockPanel 信息条/邻近预取共享同一 cache key (只发一次请求)
-  const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns), enabled: !!symbol })
+  const effectiveAdjust: FuturesAdjustMode = isFuturesMain ? adjust : 'raw'
+  const kline = useQuery({ ...klineDailyQueryOptions(symbol, dateRange, extColumns, effectiveAdjust), enabled: !!symbol })
+
+  useEffect(() => {
+    if (isFuturesMain && adjust !== 'raw' && kline.data?.adjust_fallback) {
+      toast('暂无该品种换月记录，已回退不复权原始价')
+      setAdjust('raw')
+    }
+  }, [isFuturesMain, adjust, kline.data?.adjust_fallback])
 
   const rows = useMemo(() => toOHLC(kline.data?.rows ?? []), [kline.data?.rows])
   const stockInfo = kline.data?.stock_info
@@ -188,9 +206,13 @@ export function StockDailyKChart({
     storage.stockDailyMarkerStyle.set(style)
   }
 
+  const visibleSubChartMeta = useMemo(
+    () => SUB_CHART_META.filter(ind => !ind.futuresOnly || isFutures),
+    [isFutures],
+  )
   const customChart = renderer === 'lightweight' && customIndicators
   const activeSubDefs = (customChart ? [] : activeIndicators)
-    .map(key => SUB_CHART_META.find(s => s.key === key))
+    .map(key => visibleSubChartMeta.find(s => s.key === key))
     .filter((d): d is typeof SUB_CHART_META[number] => !!d)
   let subExtraH = 0
   activeSubDefs.forEach(def => { subExtraH += SUB_INFO_H + def.height })
@@ -205,7 +227,7 @@ export function StockDailyKChart({
       {showIndicatorControls && (rows.length > 0 || customChart) && (
         <div className={renderer === 'lightweight' ? `flex min-h-10 flex-wrap items-center gap-1 border-b border-border/50 bg-elevated/20 px-3 py-1.5 ${alignedLayout ? '' : 'xl:h-10 xl:flex-nowrap xl:py-0'}` : 'flex items-center gap-1.5 px-1 pb-0.5'}>
           {renderer === 'lightweight' && <span className="mr-2 shrink-0 text-xs font-semibold text-foreground">日 K</span>}
-          {!customChart && SUB_CHART_META.map(ind => (
+          {!customChart && visibleSubChartMeta.map(ind => (
             <ChartPill
               key={ind.key}
               active={activeIndicators.includes(ind.key)}
@@ -254,9 +276,32 @@ export function StockDailyKChart({
               </select>
             </div>
           )}
-          {/* 两个标注开关统一右对齐 */}
+          {/* 两个标注开关统一右对齐 + 期货 888 主连复权切换 */}
           <div className="ml-auto flex items-center gap-1.5">
-            {showMarkerToggle && showLimitMarkers && (
+            {isFuturesMain && (
+              <div className="inline-flex items-center rounded border border-border/70 overflow-hidden" aria-label="主连复权方式">
+                {([
+                  { key: 'raw', label: '不复权' },
+                  { key: 'back_diff', label: '价差复权' },
+                  { key: 'back_ratio', label: '比率复权' },
+                ] as const).map(opt => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={adjust === opt.key}
+                    onClick={() => setAdjust(opt.key)}
+                    className={`px-2 py-0.5 text-[10px] font-medium transition-colors cursor-pointer ${
+                      adjust === opt.key
+                        ? 'bg-accent/20 text-accent'
+                        : 'bg-surface text-muted hover:text-secondary hover:bg-elevated'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {showMarkerToggle && showLimitMarkers && !isFutures && (
               <div className="flex items-center gap-1">
                 <ChartPill
                   active={showMarkers}
@@ -313,6 +358,7 @@ export function StockDailyKChart({
           markerStyle={renderer === 'lightweight' ? markerStyle : undefined}
           stockInfo={stockInfo}
           assetType={kline.data?.asset_type}
+          priceTick={kline.data?.stock_info?.price_tick ?? null}
           symbol={symbol}
           linkedPrice={linkedPrice}
           onDateClick={onDateClick}

@@ -7,11 +7,16 @@ import threading
 import time
 from pathlib import Path
 
+from app.futures.symbols import is_futures_symbol
 from app.services import watchlist
 
 LEASE_SECONDS = 90
 _SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)\Z")
 logger = logging.getLogger(__name__)
+
+
+def _is_valid_symbol(s: str) -> bool:
+    return bool(_SYMBOL.fullmatch(s) or is_futures_symbol(s))
 
 
 class QuoteDemand:
@@ -25,8 +30,8 @@ class QuoteDemand:
 
     def subscribe(self, client_id: str, symbols: list[str]) -> None:
         wanted = frozenset(s.strip().upper() for s in symbols)
-        if len(symbols) > 64 or any(not _SYMBOL.fullmatch(s) for s in wanted):
-            raise ValueError("最多订阅 64 个有效标的代码（如 000985.SH）")
+        if len(symbols) > 64 or any(not _is_valid_symbol(s) for s in wanted):
+            raise ValueError("最多订阅 64 个有效标的代码（如 000985.SH 或 RB888.SHFE）")
         with self._lock:
             now = time.monotonic()
             self._expire(now)
@@ -65,4 +70,13 @@ class QuoteDemand:
             saved = cached[1]
         with self._lock:
             self._expire(now)
-            return set(saved).union(*(v[1] for v in self._leases.values()))
+            merged = set(saved).union(*(v[1] for v in self._leases.values()))
+        return {s for s in merged if not is_futures_symbol(s)}
+
+    def focus_futures_symbols(self) -> list[str]:
+        """Return active client-leased futures symbols in deterministic sorted order."""
+        now = time.monotonic()
+        with self._lock:
+            self._expire(now)
+            syms = {s for _, group in self._leases.values() for s in group if is_futures_symbol(s)}
+        return sorted(syms)

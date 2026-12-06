@@ -18,6 +18,7 @@ import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
 import { DatePicker } from '@/components/DatePicker'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
+import { FuturesQuotesPanel } from '@/components/FuturesQuotesPanel'
 import { type NavItem } from '@/lib/listNav'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { useStrategyPool } from '@/lib/useStrategyPool'
@@ -63,7 +64,8 @@ import {
 const SHOW_STRATEGY_STORE = false
 
 export function Screener() {
-  const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
+  const [assetType, setAssetType] = useState<'stock' | 'etf' | 'futures'>('stock')
+  const equityAssetType: 'stock' | 'etf' = assetType === 'etf' ? 'etf' : 'stock'
   // 周期显示筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池和执行;
   // 执行按每个策略自己声明的 timeframes 路由 (日线走盘后缓存, 分钟走本地分钟K分区)
   const [tfFilter, setTfFilter] = useState<'all' | '1d' | '1m'>('all')
@@ -275,8 +277,8 @@ export function Screener() {
   }, [dataStatus.data?.enriched?.latest_date])
 
   const strategyPresets = useMemo(
-    () => (strategies.data?.presets ?? []).filter(s => s.asset_types.includes(assetType)),
-    [strategies.data, assetType],
+    () => assetType === 'futures' ? [] : (strategies.data?.presets ?? []).filter(s => s.asset_types.includes(equityAssetType)),
+    [strategies.data, assetType, equityAssetType],
   )
 
   // 策略 ID → 名称映射
@@ -415,7 +417,7 @@ export function Screener() {
       api.screenerRunAll(
         date,
         strategyIds ?? dailyPoolIds,
-        assetType,
+        equityAssetType,
         '1d',
         ensure,
       ),
@@ -453,7 +455,7 @@ export function Screener() {
   // 同一套 2s 轮询点亮 (arrived 判据用 computed_at)。
   const runAllMinute = useMutation({
     mutationFn: (strategyIds: string[]) =>
-      api.screenerRunAll(undefined, strategyIds, assetType, '1m', true),
+      api.screenerRunAll(undefined, strategyIds, equityAssetType, '1m', true),
     onSuccess: (data) => {
       const counts: Record<string, number> = {}
       for (const [id, item] of Object.entries(data.results)) {
@@ -819,7 +821,7 @@ export function Screener() {
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({
     mutationFn: ({ id, date, timeframe: tf, ensure = false }: { id: string; date: string; timeframe: '1d' | '1m'; ensure?: boolean }) =>
-      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure),
+      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, equityAssetType, tf, ensure),
     onSuccess: (data, vars) => {
       // 同步更新卡片上的命中数
       if (!vars.date || vars.date === selectedDateRef.current) {
@@ -956,7 +958,7 @@ export function Screener() {
         name: `策略监控 · ${strategyName}`,
         enabled: true,
         type: 'strategy',
-        asset_type: assetType,
+        asset_type: equityAssetType,
         scope: 'all',
         symbols: [],
         sector: null,
@@ -1031,9 +1033,9 @@ export function Screener() {
              间距取 1.5 (6px): 1440px 宽下总占位 939+54=993px, 刚好单行放下;
              8px 间距则是 1011px, 会在 1440 只剩一个按钮孤零零折行。 */
           <div className="flex flex-wrap items-center justify-end gap-1.5">
-            {/* 资产类型切换: 股票 / ETF (分钟策略 asset_types 仅股票, ETF 列表自然不含) */}
+            {/* 资产类型切换: 股票 / ETF / 期货 */}
             <div className="flex items-center h-7 rounded-btn border border-border overflow-hidden">
-              {(['stock', 'etf'] as const).map(t => (
+              {(['stock', 'etf', 'futures'] as const).map(t => (
                 <button
                   key={t}
                   onClick={() => { setAssetType(t); setActiveStrategy(null); setResult(null); setShowAll(false) }}
@@ -1043,10 +1045,12 @@ export function Screener() {
                       : 'text-muted hover:text-secondary hover:bg-elevated'
                     }`}
                 >
-                  {t === 'stock' ? '股票' : 'ETF'}
+                  {t === 'stock' ? '股票' : t === 'etf' ? 'ETF' : '期货'}
                 </button>
               ))}
             </div>
+            {assetType !== 'futures' && (
+            <>
             {/* 周期筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池与执行路由 */}
             <div className="flex items-center h-7 rounded-btn border border-border overflow-hidden">
               {(['all', '1d', '1m'] as const).map(tf => (
@@ -1174,10 +1178,24 @@ export function Screener() {
                 <SlidersHorizontal className="h-3.5 w-3.5" />
               </button>
             </div>
+            </>
+            )}
           </div>
         }
       />
 
+      {assetType === 'futures' ? (
+        <div className="px-8 py-4">
+          <FuturesQuotesPanel
+            mode="market"
+            onSelectContract={(sym, name, navList) => {
+              setPreviewSymbol(sym)
+              setPreviewName(name)
+              setPreviewNavList(navList)
+            }}
+          />
+        </div>
+      ) : (
       <div className="px-8 py-4 space-y-3">
         {/* 策略卡片 */}
         {cardSize !== 'hidden' && (
@@ -1445,6 +1463,7 @@ export function Screener() {
           )}
         </section>
       </div>
+      )}
 
       <ListColumnCustomizer
         columns={columns}

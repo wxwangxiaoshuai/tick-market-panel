@@ -22,6 +22,8 @@ export interface OHLC {
   kdj_j?: number | null
   boll_upper?: number | null
   boll_lower?: number | null
+  open_interest?: number | null
+  oi_change?: number | null
 }
 
 export interface ChartMarker {
@@ -75,7 +77,8 @@ export interface DailyChartProps {
   customIndicatorValues?: IndicatorEvaluation
   customVolumeCompare?: Record<string, VolumeCompareSettings>
   data: OHLC[]
-  assetType?: 'stock' | 'etf' | 'index'
+  assetType?: 'stock' | 'etf' | 'index' | 'futures'
+  priceTick?: number | null
   markers?: ChartMarker[]
   ranges?: ChartRange[]
   priceLines?: ChartPriceLine[]

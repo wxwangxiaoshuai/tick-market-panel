@@ -8,7 +8,7 @@ otherwise the next trading day (e.g. Saturday 01:30 -> Monday).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
@@ -193,3 +193,137 @@ def has_night_session_on(
     nxt = next_trading_day(calendar_date, is_trading_day_fn=checker)
     expected_gap = 3 if calendar_date.weekday() == 4 else 1
     return (nxt - calendar_date).days <= expected_gap
+
+
+def build_unbounded_trading_day_fn(
+    known_trading_days: Collection[date] | None,
+) -> Callable[[date], bool]:
+    """Convert a finite historical trading-day set into an unbounded predicate.
+
+    Within ``[min_day, max_day]``, look up the known calendar; outside that range
+    (e.g. night session looking ahead to next Monday), fall back to ``d.weekday() < 5``.
+    """
+    days = frozenset(known_trading_days) if known_trading_days else frozenset()
+    if not days:
+        return _default_weekday_checker
+    min_day, max_day = min(days), max(days)
+
+    def _check(d: date) -> bool:
+        if min_day <= d <= max_day:
+            return d in days
+        return d.weekday() < 5
+
+    return _check
+
+
+def _in_window(t: time, start: time, end: time) -> bool:
+    """Closed-interval check; ``end == time(0, 0)`` represents ``24:00``."""
+    if end == time(0, 0):
+        return t >= start
+    return start <= t <= end
+
+
+def is_profile_active_at(
+    dt: datetime,
+    profile: SessionProfile | str,
+    *,
+    trading_days: Sequence[date] | set[date] | None = None,
+    is_trading_day_fn: Callable[[date], bool] | None = None,
+) -> bool:
+    """Return True if Beijing wall-clock *dt* is inside an active window for *profile*."""
+    bj = ensure_beijing_naive(dt)
+    prof = SessionProfile(profile)
+    checker = _build_trading_day_checker(trading_days, is_trading_day_fn)
+    t = bj.time()
+    cal = bj.date()
+
+    for win in SESSION_TEMPLATES[prof]:
+        if not win.is_night:
+            if checker(cal) and _in_window(t, win.start, win.end):
+                return True
+        elif win.start >= NIGHT_START_CUTOFF:
+            if has_night_session_on(cal, prof, is_trading_day_fn=checker) and _in_window(t, win.start, win.end):
+                return True
+        else:
+            prev_cal = cal - timedelta(days=1)
+            if has_night_session_on(prev_cal, prof, is_trading_day_fn=checker) and _in_window(t, win.start, win.end):
+                return True
+    return False
+
+
+def active_profiles_at(
+    dt: datetime,
+    *,
+    trading_days: Sequence[date] | set[date] | None = None,
+    is_trading_day_fn: Callable[[date], bool] | None = None,
+) -> tuple[str, frozenset[SessionProfile]]:
+    """Return ``(session_state, active_profiles)`` at Beijing timestamp *dt*.
+
+    - ``10:20`` on a trading day -> ``("day_trading", {CFFEX_EQUITY, CFFEX_BOND})``
+    - ``12:00`` / ``03:00`` -> ``("closed", frozenset())``
+    - ``21:15`` -> ``("night_trading", {NIGHT_2300, NIGHT_0100, NIGHT_0230})``
+    - ``23:30`` -> ``("night_trading", {NIGHT_0100, NIGHT_0230})``
+    - ``01:30`` -> ``("night_trading", {NIGHT_0230})``
+    """
+    bj = ensure_beijing_naive(dt)
+    checker = _build_trading_day_checker(trading_days, is_trading_day_fn)
+    active = frozenset(
+        p for p in SessionProfile
+        if is_profile_active_at(bj, p, is_trading_day_fn=checker)
+    )
+    if not active:
+        return "closed", active
+    t = bj.time()
+    is_night = t >= NIGHT_START_CUTOFF or t < EARLY_MORNING_CUTOFF
+    return ("night_trading" if is_night else "day_trading"), active
+
+
+def next_open_label(
+    dt: datetime,
+    *,
+    trading_days: Sequence[date] | set[date] | None = None,
+    is_trading_day_fn: Callable[[date], bool] | None = None,
+) -> str:
+    """Return the next session opening ``HH:MM`` label (Beijing time) when market is closed."""
+    bj = ensure_beijing_naive(dt)
+    checker = _build_trading_day_checker(trading_days, is_trading_day_fn)
+    cal = bj.date()
+    t = bj.time()
+
+    if checker(cal):
+        if t < time(9, 0):
+            return "09:00"
+        if t < time(13, 0):
+            return "13:00"
+        if t < time(21, 0) and has_night_session_on(
+            cal, SessionProfile.NIGHT_2300, is_trading_day_fn=checker
+        ):
+            return "21:00"
+    return "09:00"
+
+
+def resolve_active_trading_date(
+    dt: datetime,
+    *,
+    trading_days: Sequence[date] | set[date] | None = None,
+    is_trading_day_fn: Callable[[date], bool] | None = None,
+) -> date:
+    """Safe trading-date resolution for realtime snapshots and intraday default date.
+
+    - Trading-day daytime and night sessions (including Friday night / Saturday early morning):
+      identical to ``resolve_trading_date``.
+    - Non-trading-day daytime (``06:00 <= t < 18:00`` and not a trading day):
+      explicitly walks backward to the most recent completed trading day.
+    """
+    bj = ensure_beijing_naive(dt)
+    checker = _build_trading_day_checker(trading_days, is_trading_day_fn)
+    t = bj.time()
+    cal = bj.date()
+    if EARLY_MORNING_CUTOFF <= t < NIGHT_START_CUTOFF and not checker(cal):
+        cur = cal - timedelta(days=1)
+        for _ in range(30):
+            if checker(cur):
+                return cur
+            cur -= timedelta(days=1)
+        return cal
+    return resolve_trading_date(bj, is_trading_day_fn=checker)

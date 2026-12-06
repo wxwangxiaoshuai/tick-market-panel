@@ -1,7 +1,8 @@
 import { useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { SSE_INVALIDATE_PREFIXES, QK } from './queryKeys'
-import { klineDailyLatestQueryOptions, mergeLatestKlineRow } from './kline'
+import { klineDailyLatestQueryOptions, mergeLatestKlineRow, cnToday } from './kline'
+import { isFuturesSymbol } from './intraday-chart'
 import { getQueryConfig } from './useQueryConfig'
 import { toast } from '@/components/Toast'
 import { pushAlertToasts } from '@/components/AlertToast'
@@ -196,8 +197,9 @@ export function useQuoteStream(
         }
         // 策略明细接口取同日最新报价，普通行情事件只需刷新明细。
         refreshStrategies(false)
-        // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部。
+        // 焦点股票日K增量刷新: 只取内存中的当日行并合并缓存尾部（排除期货代码）。
         if (document.visibilityState !== 'hidden') for (const symbol of focusSymbols()) {
+          if (isFuturesSymbol(symbol)) continue
           void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
             .then((latest) => {
               if (!focusSymbols().includes(symbol)) return
@@ -216,6 +218,40 @@ export function useQuoteStream(
               }
             })
             .catch(() => {})
+        }
+      })
+
+      es.addEventListener('futures_quotes_updated', (e: MessageEvent) => {
+        if (!revisions.accept('futures_quotes', e.data)) return
+        // 不受 A 股 enabledRef.current 门控：关闭 A 股开关仅开期货时仍需正常推送 (P1-2)
+        const rt = refetchType()
+        qc.invalidateQueries({ queryKey: ['futures-quotes'], refetchType: rt })
+        qc.invalidateQueries({ queryKey: QK.futuresRealtimeStatus, refetchType: rt })
+        qc.invalidateQueries({ queryKey: ['futures-contract'], refetchType: rt })
+        if (document.visibilityState !== 'hidden') {
+          const todayStr = cnToday()
+          for (const symbol of focusSymbols()) {
+            if (!isFuturesSymbol(symbol)) continue
+            qc.invalidateQueries({ queryKey: ['kline-minute', symbol], refetchType: rt })
+            void qc.fetchQuery({ ...klineDailyLatestQueryOptions(symbol), staleTime: 0 })
+              .then((latest) => {
+                if (!focusSymbols().includes(symbol)) return
+                const latestDate = latest.row ? String(latest.row.date).slice(0, 10) : ''
+                const queries = qc.getQueryCache().findAll({ queryKey: ['kline', symbol] })
+                for (const query of queries) {
+                  const start = String(query.queryKey[2] ?? '')
+                  const end = String(query.queryKey[3] ?? '')
+                  // 期货夜盘归属下一交易日（latestDate > cnToday()），当 end >= cnToday() 时放行尾部合并
+                  const isLiveWindow = !end || end >= todayStr
+                  if (latestDate && ((start && latestDate < start) || (!isLiveWindow && end && latestDate > end))) continue
+                  qc.setQueryData<KlineDailyResponse>(
+                    query.queryKey,
+                    current => mergeLatestKlineRow(current, latest),
+                  )
+                }
+              })
+              .catch(() => {})
+          }
         }
       })
 

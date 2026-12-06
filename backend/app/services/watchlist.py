@@ -27,6 +27,7 @@ import polars as pl
 from app.config import settings
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.data_providers.rate_limits import chunked, resolve_limit
+from app.futures.symbols import is_futures_symbol
 from app.tickflow.client import get_client
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ _ENTRY_SCHEMA = {
     "added_at": pl.Utf8,
     "note": pl.Utf8,
     "group_ids": pl.List(pl.Utf8),
+    "asset_type": pl.Utf8,
 }
 
 
@@ -108,6 +110,10 @@ def _read_entries() -> pl.DataFrame:
         df = df.with_columns(pl.lit("", dtype=pl.Utf8).alias("added_at"))
     if "note" not in df.columns:
         df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("note"))
+    if "asset_type" not in df.columns:
+        syms = df["symbol"].to_list()
+        derived = ["futures" if (s and is_futures_symbol(s)) else None for s in syms]
+        df = df.with_columns(pl.Series("asset_type", derived, dtype=pl.Utf8))
     return df.select(list(_ENTRY_SCHEMA))
 
 
@@ -186,8 +192,26 @@ def list_symbols() -> list[dict]:
         return [] if df.is_empty() else df.to_dicts()
 
 
-def add(symbol: str, note: str = "", group_id: str | None = None) -> list[dict]:
-    rows, _ = add_batch([symbol], note=note, group_id=group_id)
+def list_futures_symbols() -> list[str]:
+    """Return futures symbols persisted in watchlist, preserving list order."""
+    with _LOCK:
+        df = _read_entries()
+        if df.is_empty():
+            return []
+        return [
+            r["symbol"]
+            for r in df.to_dicts()
+            if r.get("symbol") and (r.get("asset_type") == "futures" or is_futures_symbol(r["symbol"]))
+        ]
+
+
+def add(
+    symbol: str,
+    note: str = "",
+    group_id: str | None = None,
+    asset_type: str | None = None,
+) -> list[dict]:
+    rows, _ = add_batch([symbol], note=note, group_id=group_id, asset_type=asset_type)
     return rows
 
 
@@ -196,6 +220,7 @@ def add_batch(
     note: str = "",
     group_id: str | None = None,
     group_ids: list[str] | None = None,
+    asset_type: str | None = None,
 ) -> tuple[list[dict], int]:
     """批量添加并保持既有语义：每个新处理的标的移动到列表最前面。
 
@@ -223,11 +248,18 @@ def add_batch(
             for gid in apply_ids:
                 if gid not in gids:
                     gids.append(gid)
+            resolved_asset_type = asset_type
+            if resolved_asset_type is None:
+                if is_futures_symbol(symbol):
+                    resolved_asset_type = "futures"
+                elif existing is not None:
+                    resolved_asset_type = existing.get("asset_type")
             rows.insert(0, {
                 "symbol": symbol,
                 "added_at": datetime.utcnow().isoformat(timespec="seconds"),
                 "note": note,
                 "group_ids": gids,
+                "asset_type": resolved_asset_type,
             })
         out = pl.DataFrame(rows, schema=_ENTRY_SCHEMA) if rows else _empty_entries()
         _write_entries(out)

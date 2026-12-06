@@ -59,6 +59,10 @@ export const QK = {
   capabilityMatrix: ['capability-matrix'] as const,
   futuresInstruments: ['futures-instruments'] as const,
   futuresRollover:    ['futures-rollover'] as const,
+  futuresQuotes:      (params?: { exchange?: string; scope?: string; q?: string; watchlistOnly?: boolean; groupId?: string }) =>
+    ['futures-quotes', params?.exchange ?? 'ALL', params?.scope ?? 'main', params?.q ?? '', Boolean(params?.watchlistOnly), params?.groupId ?? ''] as const,
+  futuresContract:    (symbol: string) => ['futures-contract', symbol] as const,
+  futuresRealtimeStatus: ['futures-realtime-status'] as const,
   quoteStatus:    ['quote-status'] as const,
   quoteInterval:  ['quote-interval'] as const,
   auctionStrategyWindow: ['auction-strategy-window'] as const,
@@ -155,8 +159,10 @@ export const QK = {
   chartIndicatorLibrary: ['chart-indicators'] as const,
   chartIndicatorValues: (symbol: string, timeframe: string, program: string, source: string) =>
     ['chart-indicator-values', symbol, timeframe, program, source] as const,
-  kline:                (symbol: string, start: string, end: string, extColumns?: string) =>
-                           ['kline', symbol, start, end, extColumns ?? ''] as const,
+  kline:                (symbol: string, start: string, end: string, extColumns?: string, adjust?: string) =>
+                           adjust && adjust !== 'raw'
+                             ? ['kline', symbol, start, end, extColumns ?? '', adjust] as const
+                             : ['kline', symbol, start, end, extColumns ?? ''] as const,
   // 批量标的名称查询键: 排序后 join — 同一集合不同来源顺序 (draft/分组成员/
   // 持仓+订单合并) 得到同一键, 复用缓存而不是各拼各的重复请求。
   instrumentNames:      (symbols: readonly string[]) =>

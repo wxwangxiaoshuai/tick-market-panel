@@ -283,6 +283,7 @@ export interface MinuteKlineRow {
   close: number
   volume: number
   amount: number | null
+  open_interest?: number | null
 }
 
 export interface MinuteKlineSession {
@@ -329,6 +330,11 @@ export interface KlineRow {
   /** 图表异动判定使用未复权价格与引擎的当日判定价，不与复权 OHLC 混用。 */
   raw_low?: number | null
   raw_close?: number | null
+  open_interest?: number | null
+  oi_change?: number | null
+  pre_settlement?: number | null
+  settlement_price?: number | null
+  limit_up_price?: number | null
   limit_down_price?: number | null
   signal_limit_up?: boolean | null
   signal_limit_down?: boolean | null
@@ -355,19 +361,109 @@ export interface QuoteFreshness {
   max_age_ms: number
 }
 
+export type FuturesAdjustMode = 'raw' | 'back_diff' | 'back_ratio'
+
+export type FuturesSessionState =
+  | 'day_trading'
+  | 'night_trading'
+  | 'closed'
+  | 'disabled'
+  | 'unavailable'
+  | 'degraded'
+
+export interface FuturesQuoteRow {
+  symbol: string
+  name: string
+  exchange: string
+  product_id: string
+  contract_type: 'main' | 'index' | 'contract' | string
+  last_price: number | null
+  open: number | null
+  high: number | null
+  low: number | null
+  pre_settlement: number | null
+  pre_settlement_degraded: boolean
+  change: number | null
+  change_pct: number | null
+  volume: number | null
+  amount: number | null
+  open_interest: number | null
+  oi_change: number | null
+  limit_up_price: number | null
+  limit_down_price: number | null
+  underlying_symbol: string | null
+  multiplier: number | null
+  price_tick: number | null
+  margin_ratio: number | null
+  expire_date: string | null
+  days_to_expire: number | null
+  session_profile: string | null
+  in_watchlist: boolean
+  group_ids: string[]
+  quote_ts: number | null
+}
+
+export interface FuturesQuotesResponse {
+  rows: FuturesQuoteRow[]
+  trading_date: string | null
+  as_of: number | null
+  total: number
+}
+
+export interface FuturesContractDetail extends FuturesQuoteRow {
+  active_trading_date: string | null
+  has_rollover: boolean
+  fee_type: string | null
+  open_fee: number | null
+  close_fee: number | null
+  close_today_fee: number | null
+}
+
+export interface FuturesRealtimeStatus {
+  enabled: boolean
+  running: boolean
+  session_state: FuturesSessionState
+  active_session_label: string
+  next_open: string | null
+  subscribed_count: number
+  candidate_count: number
+  limit: number
+  truncated: boolean
+  degraded_reason: string | null
+  last_update: number | null
+  provider_name: string
+  provider_usable: boolean
+  interval_s: number
+  subscribe_main_contracts: boolean
+}
+
 export interface KlineDailyResponse {
   symbol: string
-  asset_type?: 'stock' | 'etf' | 'index'
+  asset_type?: 'stock' | 'etf' | 'index' | 'futures'
   name?: string
-  stock_info?: { name?: string; total_shares?: number; float_shares?: number; ext?: Record<string, unknown> }
+  stock_info?: {
+    name?: string
+    total_shares?: number
+    float_shares?: number
+    ext?: Record<string, unknown>
+    exchange?: string
+    product_id?: string
+    contract_type?: string
+    multiplier?: number | null
+    price_tick?: number | null
+    session_profile?: string | null
+  }
   rows: KlineRow[]
   source?: string
   quote_freshness?: QuoteFreshness | null
+  adjust_applied?: FuturesAdjustMode
+  adjust_fallback?: boolean
+  active_trading_date?: string
 }
 
 export interface KlineDailyLatestResponse {
   symbol: string
-  asset_type?: 'stock' | 'etf' | 'index'
+  asset_type?: 'stock' | 'etf' | 'index' | 'futures'
   row: KlineRow | null
   source: 'live' | 'none'
   quote_freshness?: QuoteFreshness | null
@@ -3326,6 +3422,43 @@ export const api = {
       body: JSON.stringify(payload),
       timeoutMs: 120_000,
     }),
+  futuresQuotes: (params?: {
+    exchange?: string
+    scope?: 'main' | 'all'
+    q?: string
+    watchlist_only?: boolean
+    group_id?: string
+  }) => {
+    const sp = new URLSearchParams()
+    if (params?.exchange) sp.set('exchange', params.exchange)
+    if (params?.scope) sp.set('scope', params.scope)
+    if (params?.q) sp.set('q', params.q)
+    if (params?.watchlist_only) sp.set('watchlist_only', 'true')
+    if (params?.group_id) sp.set('group_id', params.group_id)
+    const qs = sp.toString()
+    return request<FuturesQuotesResponse>(`/api/futures/quotes${qs ? `?${qs}` : ''}`)
+  },
+  futuresContract: (symbol: string) =>
+    request<FuturesContractDetail>(`/api/futures/contract/${encodeURIComponent(symbol)}`),
+  futuresRealtimeStatus: () =>
+    request<FuturesRealtimeStatus>('/api/futures/realtime/status'),
+  updateFuturesRealtimePrefs: (payload: {
+    enabled?: boolean
+    interval_s?: number
+    subscribe_main_contracts?: boolean
+    subscribe_limit?: number
+  }) =>
+    request<{
+      ok: boolean
+      futures_realtime_enabled: boolean
+      futures_realtime_interval: number
+      futures_subscribe_main_contracts: boolean
+      futures_subscribe_limit: number
+      status: FuturesRealtimeStatus | null
+    }>('/api/settings/preferences/futures-realtime', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   testDataSource: (
     provider: string,
     dataset: string,
@@ -3744,12 +3877,20 @@ export const api = {
   redetectCapabilities: () =>
     request<CapabilitiesResponse>('/api/capabilities/redetect', { method: 'POST' }),
 
-  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal) =>
+  klineDaily: (
+    symbol: string,
+    days = 120,
+    dateRange?: { start: string; end: string },
+    extColumns?: string,
+    signal?: AbortSignal,
+    adjust?: FuturesAdjustMode,
+  ) =>
     request<KlineDailyResponse>(
       (dateRange
         ? `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
-      + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : ''),
+      + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : '')
+      + (adjust && adjust !== 'raw' ? `&adjust=${encodeURIComponent(adjust)}` : ''),
       signal ? { signal } : undefined,
     ),
   klineDailyLatest: (symbol: string) =>
@@ -3791,9 +3932,16 @@ export const api = {
       /** local_partial 时: 该交易日应有根数 / 实有根数 */
       expected?: number
       actual?: number
-      asset_type?: 'stock' | 'etf' | 'index'
+      asset_type?: 'stock' | 'etf' | 'index' | 'futures'
       price_limit?: PriceLimitInfo | null
       prev_close?: number | null
+      trading_date?: string | null
+      active_trading_date?: string | null
+      session_profile?: string | null
+      multiplier?: number | null
+      price_tick?: number | null
+      pre_settlement?: number | null
+      pre_settlement_degraded?: boolean
     }>(
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
       signal ? { signal } : undefined,

@@ -1393,6 +1393,16 @@ class KlineRepository:
         供行情轮询线程使用 —— 避免在热路径上做重活阻塞股票行情/告警;缓存由 ETF 实时
         flush 焐热, 未焐热(无 ETF 实时数据)时返回空表, 本轮跳过 ETF 评估即可。
         """
+        if asset_type == "futures":
+            df = self.get_futures_enriched()
+            if df.is_empty():
+                df = self.get_futures_daily()
+            if df.is_empty():
+                return pl.DataFrame(), None
+            max_date = df["date"].max()
+            if max_date is None:
+                return pl.DataFrame(), None
+            return df.filter(pl.col("date") == max_date), max_date
         self._assert_daily_usable(asset_type)
         if asset_type == "stock":
             return self.get_enriched_latest()
@@ -1623,6 +1633,8 @@ class KlineRepository:
             return df
         if asset_type == "etf":
             return self.get_etf_instruments()
+        if asset_type == "futures":
+            return self.get_futures_instruments()
         return pl.DataFrame()
 
     def get_index_symbol_set(self) -> set[str]:
@@ -1643,12 +1655,35 @@ class KlineRepository:
             self._etf_symbol_set_cache = set(df["symbol"].cast(pl.Utf8).to_list())
         return self._etf_symbol_set_cache
 
+    def get_trading_dates(self) -> list[date]:
+        """Return sorted known trading dates discovered from local daily/futures partition directories."""
+        found: set[date] = set()
+        for dirname in ("kline_daily", "kline_futures_daily"):
+            base = self.store.data_dir / dirname
+            if not base.exists():
+                continue
+            try:
+                for child in base.iterdir():
+                    name = child.name
+                    if name.startswith("date="):
+                        try:
+                            found.add(date.fromisoformat(name[5:]))
+                        except ValueError:
+                            continue
+            except OSError:
+                continue
+        return sorted(found)
+
     def resolve_asset_type(self, symbol: str) -> str:
-        """按 symbol 判定资产类型: etf / index / stock(默认)。
+        """按 symbol 判定资产类型: futures / etf / index / stock(默认)。
 
         供 API 层对单标的查询做资产分流 (get_daily_asset 等)。
         ETF/指数集合为 memo, 每请求查询成本可忽略。
         """
+        from app.futures.symbols import is_futures_symbol
+
+        if is_futures_symbol(symbol):
+            return "futures"
         if symbol in self.get_etf_symbol_set():
             return "etf"
         if symbol in self.get_index_symbol_set():
@@ -1933,6 +1968,18 @@ class KlineRepository:
             return self.get_index_daily(symbol, start, end, columns)
         if asset_type == "etf":
             return self.get_etf_daily(symbol, start, end, columns)
+        if asset_type == "futures":
+            df = self.get_futures_enriched(symbols=[symbol], start_date=start, end_date=end)
+            if df.is_empty():
+                df = self.get_futures_daily(symbols=[symbol], start_date=start, end_date=end)
+            if df.is_empty():
+                return df
+            df = df.sort("date")
+            if columns:
+                keep = [c for c in columns if c in df.columns]
+                if keep:
+                    df = df.select(keep)
+            return df
         return pl.DataFrame()
 
     def chart_history_version(

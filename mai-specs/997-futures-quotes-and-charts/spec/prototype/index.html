@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>F3 期货夜盘实时行情与看盘视图 — Tick Stock Panel 静态原型</title>
+  <link rel="stylesheet" href="../../../_ui/base.css" />
+  <style>
+    .shell { max-width: 1360px; margin: 0 auto; padding: 18px 24px 96px; display: flex; flex-direction: column; gap: 14px; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .seg { display: inline-flex; background: hsl(var(--elevated)); border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 2px; gap: 2px; }
+    .seg button { border: none; background: transparent; color: hsl(var(--fg-secondary)); padding: 5px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; font-weight: 500; }
+    .seg button.active { background: hsl(var(--surface)); color: hsl(var(--fg-primary)); box-shadow: 0 1px 2px rgba(0,0,0,.18); }
+    .status-strip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--surface)); }
+    .status-strip.warn { border-color: hsl(var(--warning) / .45); background: hsl(var(--warning) / .08); }
+    .status-strip.err { border-color: hsl(var(--danger) / .45); background: hsl(var(--danger) / .08); }
+    .status-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 12px; }
+    .status-right { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+    .dot.live { background: hsl(var(--bear)); box-shadow: 0 0 0 3px hsl(var(--bear) / .2); }
+    .dot.idle { background: hsl(var(--fg-muted)); }
+    .dot.warn { background: hsl(var(--warning)); }
+    .dot.err { background: hsl(var(--danger)); }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid hsl(var(--border)); background: hsl(var(--elevated)); color: hsl(var(--fg-secondary)); }
+    .pill.warn { border-color: hsl(var(--warning) / .5); color: hsl(var(--warning)); background: hsl(var(--warning) / .1); }
+    .pill.bull { border-color: hsl(var(--bull) / .4); color: hsl(var(--bull)); background: hsl(var(--bull) / .08); }
+    .pill.accent { border-color: hsl(var(--accent) / .4); color: hsl(var(--accent)); background: hsl(var(--accent) / .1); }
+    .toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: hsl(var(--fg-secondary)); user-select: none; }
+    .toggle input { accent-color: hsl(var(--accent)); }
+    .filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { border: 1px solid hsl(var(--border)); background: hsl(var(--surface)); color: hsl(var(--fg-secondary)); padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+    .chip.active { border-color: hsl(var(--accent)); color: hsl(var(--accent)); background: hsl(var(--accent) / .1); font-weight: 500; }
+    .search-input { height: 30px; width: 220px; padding: 0 10px; border-radius: 6px; border: 1px solid hsl(var(--border)); background: hsl(var(--surface)); color: hsl(var(--fg-primary)); font-size: 12px; }
+    .btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid hsl(var(--border)); background: hsl(var(--elevated)); color: hsl(var(--fg-primary)); font-size: 12px; cursor: pointer; }
+    .btn.primary { border-color: hsl(var(--accent)); background: hsl(var(--accent)); color: #fff; }
+    .card { border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--surface)); overflow: hidden; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th { text-align: right; padding: 9px 12px; font-weight: 500; color: hsl(var(--fg-muted)); border-bottom: 1px solid hsl(var(--border)); white-space: nowrap; background: hsl(var(--elevated) / .5); }
+    th:first-child, td:first-child { text-align: left; }
+    td { text-align: right; padding: 9px 12px; border-bottom: 1px solid hsl(var(--border) / .6); white-space: nowrap; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover { background: hsl(var(--elevated) / .65); }
+    .sym-main { font-weight: 600; color: hsl(var(--fg-primary)); }
+    .sym-sub { font-size: 11px; color: hsl(var(--fg-muted)); margin-left: 6px; }
+    .bull { color: hsl(var(--bull)); }
+    .bear { color: hsl(var(--bear)); }
+    .muted { color: hsl(var(--fg-muted)); }
+    .star { color: hsl(var(--warning)); font-size: 13px; }
+    .star.off { color: hsl(var(--fg-muted)); opacity: .5; }
+
+    /* 看盘详情卡片 */
+    .detail-head { padding: 14px 16px; border-bottom: 1px solid hsl(var(--border)); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .price-hero { display: flex; align-items: baseline; gap: 10px; }
+    .price-big { font-size: 22px; font-weight: 700; }
+    .spec-grid { display: grid; grid-template-columns: repeat(8, minmax(96px, 1fr)); gap: 10px; padding: 10px 16px; border-bottom: 1px solid hsl(var(--border)); background: hsl(var(--elevated) / .35); }
+    @media (max-width: 1080px) { .spec-grid { grid-template-columns: repeat(4, minmax(90px, 1fr)); } }
+    @media (max-width: 640px) { .spec-grid { grid-template-columns: repeat(2, minmax(90px, 1fr)); } }
+    .spec-item { display: flex; flex-direction: column; gap: 2px; }
+    .spec-k { font-size: 11px; color: hsl(var(--fg-muted)); }
+    .spec-v { font-size: 12px; font-weight: 500; color: hsl(var(--fg-primary)); }
+    .chart-toolbar { padding: 10px 16px; border-bottom: 1px solid hsl(var(--border)); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .chart-box { padding: 12px 16px 16px; }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 11px; color: hsl(var(--fg-secondary)); margin-bottom: 8px; }
+    .toast { padding: 8px 12px; border-radius: 8px; border: 1px solid hsl(var(--warning) / .5); background: hsl(var(--warning) / .1); color: hsl(var(--warning)); font-size: 12px; margin-bottom: 10px; display: none; }
+    .toast.show { display: block; }
+    .hidden { display: none !important; }
+
+    /* 原型底栏 */
+    .proto-bar { position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px; z-index: 40; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px; border: 1px solid hsl(var(--border)); background: hsl(var(--surface) / .96); box-shadow: 0 8px 24px rgba(0,0,0,.35); max-width: calc(100vw - 24px); }
+    .proto-bar-tag { font-size: 11px; font-weight: 600; color: hsl(var(--accent)); padding-right: 4px; }
+    .proto-btn { border: 1px solid hsl(var(--border)); background: hsl(var(--elevated)); color: hsl(var(--fg-secondary)); padding: 4px 10px; border-radius: 999px; font-size: 11px; cursor: pointer; }
+    .proto-btn.active { border-color: hsl(var(--accent)); background: hsl(var(--accent)); color: #fff; }
+  </style>
+</head>
+<body>
+  <header class="tsp-header">
+    <div class="topbar">
+      <div>
+        <h1>行情与自选</h1>
+        <p>通过资产类型切换至期货看盘，支持夜盘/日盘实时行情、动态分时轴与主连换月复权</p>
+      </div>
+      <div class="seg" role="tablist" aria-label="资产类型">
+        <button type="button" role="tab" aria-selected="false">股票</button>
+        <button type="button" role="tab" aria-selected="false">ETF</button>
+        <button type="button" role="tab" aria-selected="true" class="active">期货</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- 期货实时状态条 -->
+    <section id="statusStrip" class="status-strip" aria-label="期货实时行情状态">
+      <div class="status-left">
+        <span id="statusDot" class="dot live"></span>
+        <strong id="statusText">夜盘交易中 · 更新于 21:42:18</strong>
+        <span id="statusBadge" class="pill accent mono">已订阅 78/120</span>
+        <span id="statusExtra" class="pill warn hidden"></span>
+        <button id="statusAction" class="btn hidden" type="button">前往数据源设置</button>
+      </div>
+      <div class="status-right">
+        <label class="toggle"><input type="checkbox" checked /> 订阅主力报价层 (888)</label>
+        <label class="toggle"><input type="checkbox" checked /> 期货实时行情</label>
+      </div>
+    </section>
+
+    <!-- 视图 1：期货报价表 -->
+    <section id="viewQuotes" class="card">
+      <div class="chart-toolbar">
+        <div class="chips" id="exChips">
+          <button class="chip active" data-ex="ALL" type="button">全部</button>
+          <button class="chip" data-ex="SHFE" type="button">上期所</button>
+          <button class="chip" data-ex="DCE" type="button">大商所</button>
+          <button class="chip" data-ex="CZCE" type="button">郑商所</button>
+          <button class="chip" data-ex="INE" type="button">上期能源</button>
+          <button class="chip" data-ex="GFEX" type="button">广期所</button>
+          <button class="chip" data-ex="CFFEX" type="button">中金所</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="seg">
+            <button type="button" class="active">主力合约</button>
+            <button type="button">全部合约</button>
+          </div>
+          <input class="search-input" type="search" placeholder="搜索合约代码 / 名称，如 RB888" />
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>合约</th>
+              <th>最新价</th>
+              <th>涨跌幅 (昨结)</th>
+              <th>涨跌额</th>
+              <th>昨结算价</th>
+              <th>成交量 (手)</th>
+              <th>持仓量 (手)</th>
+              <th>日增仓 (手)</th>
+              <th>主力映射</th>
+              <th>时段</th>
+              <th>自选</th>
+            </tr>
+          </thead>
+          <tbody id="quoteBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 视图 2/3：期货看盘详情（分时 / K 线） -->
+    <section id="viewDetail" class="card hidden">
+      <div class="detail-head">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <span id="dSymbol" class="sym-main mono" style="font-size:15px;">RB888.SHFE</span>
+            <span id="dName" class="sym-sub" style="font-size:13px;">螺纹钢主连</span>
+            <span id="dSession" class="pill accent" style="margin-left:6px;">夜盘 21:00–23:00</span>
+          </div>
+          <div class="price-hero mono">
+            <span id="dPrice" class="price-big bull">3542</span>
+            <span id="dChg" class="bull">+42 (+1.20%)</span>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="btn" type="button" onclick="setMode('quotes')">返回报价表</button>
+          <button class="btn primary" type="button">★ 已在期货自选</button>
+        </div>
+      </div>
+
+      <!-- 期货合约信息栏 -->
+      <div class="spec-grid mono">
+        <div class="spec-item">
+          <span class="spec-k">昨结算价 <span id="fallbackTag" class="pill warn hidden" style="padding:0 5px;font-size:10px;">昨收降级</span></span>
+          <span id="sPreSettle" class="spec-v">3500</span>
+        </div>
+        <div class="spec-item"><span class="spec-k">涨停 / 跌停</span><span id="sLimits" class="spec-v"><span class="bull">3745</span> / <span class="bear">3255</span></span></div>
+        <div class="spec-item"><span class="spec-k">持仓量</span><span id="sOI" class="spec-v">1,842,300 手</span></div>
+        <div class="spec-item"><span class="spec-k">日增仓</span><span id="sOIChg" class="spec-v bull">+38,420 手</span></div>
+        <div class="spec-item"><span class="spec-k">主力映射</span><span id="sUnderlying" class="spec-v">RB2610.SHFE</span></div>
+        <div class="spec-item"><span class="spec-k">合约乘数</span><span id="sMult" class="spec-v">10 吨/手</span></div>
+        <div class="spec-item"><span class="spec-k">保证金率</span><span id="sMargin" class="spec-v">10.0%</span></div>
+        <div class="spec-item"><span class="spec-k">距到期</span><span id="sExpire" class="spec-v">连续</span></div>
+      </div>
+
+      <!-- 图表工具栏 -->
+      <div class="chart-toolbar">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="seg">
+            <button id="tabIntraday" type="button" onclick="setMode('intraday')">分时</button>
+            <button id="tabKline" type="button" onclick="setMode('kline')">日K</button>
+          </div>
+          <!-- 仅 888 主连显示复权切换 -->
+          <div id="adjWrap" class="seg hidden" aria-label="主连换月复权">
+            <button id="adjRaw" type="button" class="active" onclick="setAdj('raw')">不复权</button>
+            <button id="adjDiff" type="button" onclick="setAdj('back_diff')">价差复权</button>
+            <button id="adjRatio" type="button" onclick="setAdj('back_ratio')">比率复权</button>
+          </div>
+        </div>
+        <div id="subChartWrap" class="seg hidden" aria-label="K 线副图">
+          <button id="subVol" type="button" onclick="setSub('vol')">成交量</button>
+          <button id="subOi" type="button" class="active" onclick="setSub('oi')">持仓量 (OI)</button>
+        </div>
+      </div>
+
+      <!-- 分时图区域 -->
+      <div id="paneIntraday" class="chart-box">
+        <div class="chart-legend mono">
+          <span>基准（昨结算）：<strong>3500</strong></span>
+          <span style="color:#60A5FA;">━ 分时价 3542</span>
+          <span style="color:#FACC15;">━ 乘数均价 3528.4</span>
+          <span class="muted">公式：累计成交额 / (累计成交量 × 10)</span>
+        </div>
+        <svg viewBox="0 0 1120 300" width="100%" height="300" style="display:block;background:hsl(var(--base));border:1px solid hsl(var(--border));border-radius:8px;">
+          <!-- 横向参考线与昨结零轴 -->
+          <line x1="48" y1="30" x2="1080" y2="30" stroke="hsl(var(--border))" stroke-dasharray="2 4"/>
+          <line x1="48" y1="125" x2="1080" y2="125" stroke="hsl(var(--fg-muted))" stroke-dasharray="4 4"/>
+          <line x1="48" y1="220" x2="1080" y2="220" stroke="hsl(var(--border))" stroke-dasharray="2 4"/>
+          <!-- 夜盘 / 日盘分界虚线 -->
+          <line x1="390" y1="16" x2="390" y2="270" stroke="hsl(var(--accent))" stroke-opacity="0.55" stroke-dasharray="5 4"/>
+          <text x="210" y="24" fill="hsl(var(--fg-muted))" font-size="11" text-anchor="middle">夜盘 21:00–23:00</text>
+          <text x="735" y="24" fill="hsl(var(--fg-muted))" font-size="11" text-anchor="middle">日盘 09:00–10:15 / 10:30–11:30 / 13:30–15:00</text>
+          <!-- 10:15-10:30 与 11:30-13:30 休盘断点虚线 -->
+          <line x1="620" y1="30" x2="620" y2="270" stroke="hsl(var(--border))" stroke-dasharray="2 4"/>
+          <line x1="810" y1="30" x2="810" y2="270" stroke="hsl(var(--border))" stroke-dasharray="2 4"/>
+          <!-- Y 轴价格 -->
+          <text x="42" y="34" fill="hsl(var(--bull))" font-size="10" text-anchor="end" class="mono">3570</text>
+          <text x="42" y="129" fill="hsl(var(--fg-secondary))" font-size="10" text-anchor="end" class="mono">3500</text>
+          <text x="42" y="224" fill="hsl(var(--bear))" font-size="10" text-anchor="end" class="mono">3430</text>
+          <!-- 分时价线（夜盘已走部分 + 日盘留空骨架） -->
+          <polyline fill="none" stroke="#60A5FA" stroke-width="1.8"
+            points="48,132 82,126 116,118 150,122 184,108 218,96 252,102 286,86 320,74 354,68" />
+          <!-- 乘数均价线 -->
+          <polyline fill="none" stroke="#FACC15" stroke-width="1.4"
+            points="48,132 82,129 116,125 150,124 184,119 218,112 252,110 286,104 320,97 354,91" />
+          <!-- 成交量小柱 -->
+          <g opacity="0.65">
+            <rect x="60" y="248" width="6" height="22" fill="#EF4444"/><rect x="94" y="252" width="6" height="18" fill="#EF4444"/>
+            <rect x="128" y="256" width="6" height="14" fill="#10B981"/><rect x="162" y="242" width="6" height="28" fill="#EF4444"/>
+            <rect x="196" y="246" width="6" height="24" fill="#EF4444"/><rect x="230" y="254" width="6" height="16" fill="#10B981"/>
+            <rect x="264" y="238" width="6" height="32" fill="#EF4444"/><rect x="298" y="244" width="6" height="26" fill="#EF4444"/>
+            <rect x="332" y="249" width="6" height="21" fill="#EF4444"/>
+          </g>
+          <!-- X 轴刻度 -->
+          <text x="48" y="290" fill="hsl(var(--fg-muted))" font-size="10" class="mono">21:00</text>
+          <text x="218" y="290" fill="hsl(var(--fg-muted))" font-size="10" text-anchor="middle" class="mono">22:00</text>
+          <text x="390" y="290" fill="hsl(var(--accent))" font-size="10" text-anchor="middle" class="mono">23:00/09:00</text>
+          <text x="620" y="290" fill="hsl(var(--fg-muted))" font-size="10" text-anchor="middle" class="mono">10:15/10:30</text>
+          <text x="810" y="290" fill="hsl(var(--fg-muted))" font-size="10" text-anchor="middle" class="mono">11:30/13:30</text>
+          <text x="1080" y="290" fill="hsl(var(--fg-muted))" font-size="10" text-anchor="end" class="mono">15:00</text>
+        </svg>
+      </div>
+
+      <!-- K 线图 + 持仓量副图区域 -->
+      <div id="paneKline" class="chart-box hidden">
+        <div id="rolloverToast" class="toast">暂无该品种换月记录，已回退不复权原始价</div>
+        <div class="chart-legend mono">
+          <span id="kAdjLabel">口径：<strong>不复权（原始价）</strong></span>
+          <span>MA5 <strong style="color:#FACC15;">3516</strong></span>
+          <span>MA10 <strong style="color:#8B5CF6;">3488</strong></span>
+          <span id="kSubLegend">副图：<strong style="color:#60A5FA;">持仓量 184.2万手</strong> · <strong class="bull">日增仓 +3.84万手</strong></span>
+        </div>
+        <svg id="klineSvg" viewBox="0 0 1120 340" width="100%" height="340" style="display:block;background:hsl(var(--base));border:1px solid hsl(var(--border));border-radius:8px;">
+          <!-- 主图 K 线 -->
+          <line x1="48" y1="210" x2="1080" y2="210" stroke="hsl(var(--border))"/>
+          <!-- 换月标记虚线 -->
+          <line x1="560" y1="16" x2="560" y2="210" stroke="hsl(var(--warning))" stroke-opacity="0.5" stroke-dasharray="4 4"/>
+          <text x="566" y="28" fill="hsl(var(--warning))" font-size="10">换月日 RB2605→RB2610</text>
+          <g id="kBars"></g>
+          <!-- 副图（持仓量 OI 折线 + 日增仓红绿柱 / 或成交量） -->
+          <g id="subBars"></g>
+          <text x="54" y="228" id="subAxisTitle" fill="hsl(var(--fg-muted))" font-size="10">持仓量 (折线) / 日增仓 (红绿柱)</text>
+        </svg>
+      </div>
+    </section>
+  </main>
+
+  <!-- 原型状态切换条 -->
+  <div class="proto-bar" role="region" aria-label="原型状态切换">
+    <span class="proto-bar-tag">F3 静态原型</span>
+    <button class="proto-btn active" data-state="quotes" onclick="setMode('quotes')">1. 报价表（夜盘）</button>
+    <button class="proto-btn" data-state="intraday" onclick="setMode('intraday')">2. 分时图（夜盘+日盘）</button>
+    <button class="proto-btn" data-state="kline" onclick="setMode('kline')">3. K线（主连复权+持仓）</button>
+    <button class="proto-btn" data-state="edge" onclick="setMode('edge')">4. 异常/边界态</button>
+    <button class="proto-btn" type="button" onclick="toggleTheme()">切换亮/暗</button>
+  </div>
+
+  <script>
+    const QUOTES = [
+      { sym: 'RB888.SHFE', name: '螺纹钢主连', ex: 'SHFE', price: 3542, chgPct: 1.20, chg: 42, preSettle: 3500, vol: 1428600, oi: 1842300, oiChg: 38420, underlying: 'RB2610.SHFE', session: '夜盘 23:00', star: true },
+      { sym: 'AU888.SHFE', name: '沪金主连', ex: 'SHFE', price: 618.40, chgPct: 0.65, chg: 4.00, preSettle: 614.40, vol: 286400, oi: 215800, oiChg: 6210, underlying: 'AU2612.SHFE', session: '夜盘 02:30', star: true },
+      { sym: 'CU888.SHFE', name: '沪铜主连', ex: 'SHFE', price: 76420, chgPct: -0.48, chg: -370, preSettle: 76790, vol: 98400, oi: 164200, oiChg: -4150, underlying: 'CU2611.SHFE', session: '夜盘 01:00', star: false },
+      { sym: 'I888.DCE', name: '铁矿石主连', ex: 'DCE', price: 792.5, chgPct: 1.86, chg: 14.5, preSettle: 778.0, vol: 512000, oi: 486200, oiChg: 19300, underlying: 'I2701.DCE', session: '夜盘 23:00', star: true },
+      { sym: 'MA888.CZCE', name: '甲醇主连', ex: 'CZCE', price: 2518, chgPct: -0.94, chg: -24, preSettle: 2542, vol: 684100, oi: 712400, oiChg: -12800, underlying: 'MA2701.CZCE', session: '夜盘 23:00', star: false },
+      { sym: 'SC888.INE', name: '原油主连', ex: 'INE', price: 548.2, chgPct: 0.92, chg: 5.0, preSettle: 543.2, vol: 124500, oi: 38400, oiChg: 1420, underlying: 'SC2612.INE', session: '夜盘 02:30', star: false },
+      { sym: 'LC888.GFEX', name: '碳酸锂主连', ex: 'GFEX', price: 78450, chgPct: 2.15, chg: 1650, preSettle: 76800, vol: 245300, oi: 268900, oiChg: 11200, underlying: 'LC2701.GFEX', session: '纯日盘', star: false },
+      { sym: 'IF888.CFFEX', name: '沪深300主连', ex: 'CFFEX', price: 3982.4, chgPct: 0.42, chg: 16.6, preSettle: 3965.8, vol: 84200, oi: 124600, oiChg: 2350, underlying: 'IF2612.CFFEX', session: '中金日盘', star: true },
+    ];
+
+    let curEx = 'ALL', curMode = 'quotes', curAdj = 'raw', curSub = 'oi', edgeStep = 0;
+
+    function fmtNum(n) { return n.toLocaleString('zh-CN'); }
+
+    function renderQuotes() {
+      const rows = QUOTES.filter(r => curEx === 'ALL' || r.ex === curEx);
+      document.getElementById('quoteBody').innerHTML = rows.map(r => {
+        const cls = r.chgPct > 0 ? 'bull' : (r.chgPct < 0 ? 'bear' : 'muted');
+        const oiCls = r.oiChg > 0 ? 'bull' : (r.oiChg < 0 ? 'bear' : 'muted');
+        return `<tr onclick="setMode('intraday')">
+          <td><span class="sym-main mono">${r.sym}</span><span class="sym-sub">${r.name}</span></td>
+          <td class="mono ${cls}">${r.price}</td>
+          <td class="mono ${cls}">${r.chgPct > 0 ? '+' : ''}${r.chgPct.toFixed(2)}%</td>
+          <td class="mono ${cls}">${r.chg > 0 ? '+' : ''}${r.chg}</td>
+          <td class="mono">${r.preSettle}</td>
+          <td class="mono">${fmtNum(r.vol)}</td>
+          <td class="mono">${fmtNum(r.oi)}</td>
+          <td class="mono ${oiCls}">${r.oiChg > 0 ? '+' : ''}${fmtNum(r.oiChg)}</td>
+          <td class="mono muted">${r.underlying}</td>
+          <td><span class="pill">${r.session}</span></td>
+          <td><span class="star ${r.star ? '' : 'off'}">${r.star ? '★' : '☆'}</span></td>
+        </tr>`;
+      }).join('');
+    }
+
+    function renderKline() {
+      const kBars = document.getElementById('kBars');
+      const subBars = document.getElementById('subBars');
+      const offsetBeforeRoll = curAdj === 'raw' ? 0 : (curAdj === 'back_diff' ? -26 : -22);
+      const candles = [
+        [120,145,112,152],[145,138,132,150],[138,158,134,162],[158,148,144,164],[148,162,145,168],
+        [162,155,150,166],[155,172,152,178],[172,166,162,176], // 换月前
+        [128,118,112,132],[118,104,100,122],[104,92,88,108],[92,98,86,104],[98,82,78,102],[82,70,66,86],[70,62,58,76]
+      ];
+      kBars.innerHTML = candles.map((c, i) => {
+        const shift = i < 8 ? offsetBeforeRoll : 0;
+        const x = 90 + i * 64;
+        const o = c[0] + shift, cl = c[1] + shift, hi = c[2] + shift, lo = c[3] + shift;
+        const bull = cl <= o;
+        const color = bull ? '#EF4444' : '#10B981';
+        const top = Math.min(o, cl), h = Math.max(4, Math.abs(cl - o));
+        return `<line x1="${x}" y1="${hi}" x2="${x}" y2="${lo}" stroke="${color}" stroke-width="1.4"/>
+                <rect x="${x - 10}" y="${top}" width="20" height="${h}" fill="${color}" rx="1"/>`;
+      }).join('');
+
+      if (curSub === 'oi') {
+        const oiPts = [295,290,284,288,278,282,272,276,268,260,252,258,248,242,236];
+        const chgs = [14,10,16,-8,18,-9,20,-6,12,18,22,-12,16,14,18];
+        const bars = chgs.map((v, i) => {
+          const x = 90 + i * 64;
+          const color = v >= 0 ? 'rgba(239,68,68,0.55)' : 'rgba(16,185,129,0.55)';
+          const y = v >= 0 ? 300 - v : 300;
+          return `<rect x="${x - 8}" y="${y}" width="16" height="${Math.abs(v)}" fill="${color}"/>`;
+        }).join('');
+        const poly = oiPts.map((y, i) => `${90 + i * 64},${y}`).join(' ');
+        subBars.innerHTML = `<line x1="48" y1="300" x2="1080" y2="300" stroke="hsl(var(--border))" stroke-dasharray="2 4"/>` + bars +
+          `<polyline fill="none" stroke="#60A5FA" stroke-width="1.8" points="${poly}"/>`;
+        document.getElementById('subAxisTitle').textContent = '持仓量 (折线) / 日增仓 (红绿柱)';
+        document.getElementById('kSubLegend').innerHTML = '副图：<strong style="color:#60A5FA;">持仓量 184.2万手</strong> · <strong class="bull">日增仓 +3.84万手</strong>';
+      } else {
+        const vols = [32,24,44,28,36,22,48,30,38,52,46,26,40,34,42];
+        subBars.innerHTML = vols.map((v, i) => {
+          const x = 90 + i * 64;
+          const color = i % 3 === 1 ? 'rgba(16,185,129,0.6)' : 'rgba(239,68,68,0.6)';
+          return `<rect x="${x - 10}" y="${324 - v}" width="20" height="${v}" fill="${color}"/>`;
+        }).join('');
+        document.getElementById('subAxisTitle').textContent = '成交量 (手)';
+        document.getElementById('kSubLegend').innerHTML = '副图：<strong>成交量 142.86万手</strong>';
+      }
+    }
+
+    function setAdj(adj) {
+      curAdj = adj;
+      ['adjRaw','adjDiff','adjRatio'].forEach(id => document.getElementById(id).classList.remove('active'));
+      document.getElementById(adj === 'raw' ? 'adjRaw' : adj === 'back_diff' ? 'adjDiff' : 'adjRatio').classList.add('active');
+      const labels = { raw: '不复权（原始价）', back_diff: '价差复权（已消除换月跳空）', back_ratio: '比率复权（已消除换月跳空）' };
+      document.getElementById('kAdjLabel').innerHTML = `口径：<strong>${labels[adj]}</strong>`;
+      document.getElementById('rolloverToast').classList.remove('show');
+      renderKline();
+    }
+
+    function setSub(sub) {
+      curSub = sub;
+      document.getElementById('subVol').classList.toggle('active', sub === 'vol');
+      document.getElementById('subOi').classList.toggle('active', sub === 'oi');
+      renderKline();
+    }
+
+    function applyStatus(kind) {
+      const strip = document.getElementById('statusStrip');
+      const dot = document.getElementById('statusDot');
+      const txt = document.getElementById('statusText');
+      const badge = document.getElementById('statusBadge');
+      const extra = document.getElementById('statusExtra');
+      const act = document.getElementById('statusAction');
+      strip.className = 'status-strip';
+      dot.className = 'dot live';
+      extra.classList.add('hidden');
+      act.classList.add('hidden');
+      badge.classList.remove('hidden');
+      document.getElementById('fallbackTag').classList.add('hidden');
+      document.getElementById('sExpire').innerHTML = '连续';
+
+      if (kind === 'live') {
+        txt.textContent = '夜盘交易中 · 更新于 21:42:18';
+        badge.textContent = '已订阅 78/120';
+      } else if (kind === 'closed') {
+        dot.className = 'dot idle';
+        txt.textContent = '休盘中 · 下次开盘 21:00';
+        badge.textContent = '已挂起轮询';
+      } else if (kind === 'unconfigured') {
+        strip.className = 'status-strip warn';
+        dot.className = 'dot warn';
+        txt.textContent = '未配置期货实时行情源，请前往数据源设置开启';
+        badge.classList.add('hidden');
+        act.classList.remove('hidden');
+      } else if (kind === 'truncated') {
+        strip.className = 'status-strip warn';
+        dot.className = 'dot warn';
+        txt.textContent = '夜盘交易中 · 更新于 21:42:18';
+        badge.textContent = '已订阅 120/120';
+        extra.textContent = '已订阅 120/120 个合约（超出上限已优先保留当前查看与自选）';
+        extra.classList.remove('hidden');
+      } else if (kind === 'degraded') {
+        strip.className = 'status-strip err';
+        dot.className = 'dot err';
+        txt.textContent = '期货实时行情拉取异常，当前展示最近一次有效快照';
+        badge.textContent = '连接降级';
+        document.getElementById('fallbackTag').classList.remove('hidden');
+        document.getElementById('sExpire').innerHTML = '<span class="pill bull">距到期 10 天</span>';
+      }
+    }
+
+    function setMode(mode) {
+      curMode = mode;
+      document.querySelectorAll('.proto-btn[data-state]').forEach(b => b.classList.toggle('active', b.dataset.state === mode));
+      const vq = document.getElementById('viewQuotes');
+      const vd = document.getElementById('viewDetail');
+      const pi = document.getElementById('paneIntraday');
+      const pk = document.getElementById('paneKline');
+      const adj = document.getElementById('adjWrap');
+      const sub = document.getElementById('subChartWrap');
+
+      if (mode === 'quotes') {
+        applyStatus('live');
+        vq.classList.remove('hidden'); vd.classList.add('hidden');
+      } else if (mode === 'intraday') {
+        applyStatus('live');
+        vq.classList.add('hidden'); vd.classList.remove('hidden');
+        pi.classList.remove('hidden'); pk.classList.add('hidden');
+        adj.classList.add('hidden'); sub.classList.add('hidden');
+        document.getElementById('tabIntraday').classList.add('active');
+        document.getElementById('tabKline').classList.remove('active');
+      } else if (mode === 'kline') {
+        applyStatus('live');
+        vq.classList.add('hidden'); vd.classList.remove('hidden');
+        pi.classList.add('hidden'); pk.classList.remove('hidden');
+        adj.classList.remove('hidden'); sub.classList.remove('hidden');
+        document.getElementById('tabIntraday').classList.remove('active');
+        document.getElementById('tabKline').classList.add('active');
+        renderKline();
+      } else if (mode === 'edge') {
+        const states = ['truncated', 'closed', 'unconfigured', 'degraded'];
+        const next = states[edgeStep % states.length];
+        edgeStep++;
+        applyStatus(next);
+        if (next === 'degraded') {
+          vq.classList.add('hidden'); vd.classList.remove('hidden');
+          pi.classList.add('hidden'); pk.classList.remove('hidden');
+          adj.classList.remove('hidden'); sub.classList.remove('hidden');
+          document.getElementById('rolloverToast').classList.add('show');
+          renderKline();
+        } else {
+          vq.classList.remove('hidden'); vd.classList.add('hidden');
+        }
+      }
+    }
+
+    function toggleTheme() {
+      document.documentElement.classList.toggle('dark');
+    }
+
+    document.getElementById('exChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-ex]');
+      if (!btn) return;
+      curEx = btn.dataset.ex;
+      document.querySelectorAll('#exChips .chip').forEach(c => c.classList.toggle('active', c.dataset.ex === curEx));
+      renderQuotes();
+    });
+
+    renderQuotes();
+    renderKline();
+  </script>
+</body>
+</html>

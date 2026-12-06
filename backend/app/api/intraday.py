@@ -207,6 +207,18 @@ async def quote_stream(request: Request):
                         }),
                     }
 
+                # 期货实时行情更新（独立事件，避免误触发 A 股页面刷新）
+                if data.get("futures_quote_updated"):
+                    rev = qs.futures_quote_revision()
+                    yield {
+                        "event": "futures_quotes_updated",
+                        "data": json.dumps({
+                            "rev": rev,
+                            "revision": f"{qs._stream_id}:{rev}",
+                            "ts": int(time.time() * 1000),
+                        }),
+                    }
+
                 # 策略监控完成后, 结果已写入内存缓存; 独立通知只刷新策略个股列表。
                 if "daily_integrity_updated" in data:
                     yield {

@@ -14,6 +14,9 @@ import { StockPreviewSettingsDialog } from '@/components/StockPreviewSettingsDia
 import { NavPager, NavWrapToast } from '@/components/NavPager'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { StockMultiDayIntradayChart } from '@/components/StockMultiDayIntradayChart'
+import { StockIntradayChart } from '@/components/StockIntradayChart'
+import { FuturesInfoBar } from '@/components/FuturesInfoBar'
+import { isFuturesSymbol } from '@/lib/intraday-chart'
 import { DatePicker } from '@/components/DatePicker'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { PriceAlertDialog } from '@/components/stock-analysis/PriceAlertDialog'
@@ -453,7 +456,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                     />
                     </div>
                   </div>
-                ) : view === 'intraday' && (
+                ) : view === 'intraday' && !isFuturesSymbol(symbol) && (
                   <div className="inline-flex items-center gap-2">
                     <div className="inline-flex shrink-0 items-center rounded border border-border/60 bg-base/60 p-0.5" aria-label="分时周期">
                       {dayOptions.map(days => (
@@ -568,11 +571,11 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                 <StockPanel
                   onAssetType={handleAssetType}
                   symbol={symbol}
-                  renderer="lightweight"
+                  renderer={isFuturesSymbol(symbol) ? 'echarts' : 'lightweight'}
                   showQuoteIdentity={!name}
-                  showInfoBarCustomizer={!preferencesLoading}
+                  showInfoBarCustomizer={!preferencesLoading && !isFuturesSymbol(symbol)}
                   onCustomizeInfoBar={openInfoBarSettings}
-                  customIndicators
+                  customIndicators={!isFuturesSymbol(symbol)}
                   height={420}
                   showIntraday
                   dateRange={dateRange}
@@ -585,6 +588,21 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   addedDate={addedDate}
                 />
               ) : view === 'intraday' ? (
+                isFuturesSymbol(symbol) ? (
+                  <div className="flex min-w-0 flex-col gap-3">
+                    <FuturesInfoBar symbol={symbol} />
+                    <StockIntradayChart
+                      symbol={symbol}
+                      assetType="futures"
+                      renderer="echarts"
+                      date={null}
+                      height={480}
+                      refetchIntervalMs={intradayRefetchMs}
+                      priceLines={monitorPriceLines}
+                      onPriceDoubleClick={openPriceAlert}
+                    />
+                  </div>
+                ) : (
                 <div className="flex min-w-0 flex-col gap-4">
                 <StockPanel
                   onAssetType={handleAssetType}
@@ -610,6 +628,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   onPriceDoubleClick={openPriceAlert}
                 />
                 </div>
+                )
               ) : selectedTab && TabContent && (
                 <ExtensionBoundary key={`${selectedTab.id}:${symbol}`} extensionId={selectedTab.extensionId}>
                   <Suspense fallback={<div role="status" className="text-xs text-muted">加载中…</div>}>

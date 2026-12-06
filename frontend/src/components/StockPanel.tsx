@@ -5,6 +5,8 @@ import { type KlineRow, type FinancialMetricRecord } from '@/lib/api'
 import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, DEFAULT_INTRADAY_DAYS, cnToday } from '@/lib/kline'
 import { useQuoteSubscription } from '@/lib/useQuoteSubscription'
 import { StockInfoBar } from '@/components/StockInfoBar'
+import { FuturesInfoBar } from '@/components/FuturesInfoBar'
+import { isFuturesSymbol } from '@/lib/intraday-chart'
 import { StockInfoBarCustomizer } from '@/components/StockInfoBarCustomizer'
 import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDailyKChart'
 import { StockIntradayChart } from '@/components/StockIntradayChart'
@@ -136,7 +138,9 @@ export function StockPanel({
   const stockInfo = kline.data?.stock_info
   const name = kline.data?.name
   useEffect(() => {
-    if (kline.data?.asset_type) onAssetType?.(kline.data.asset_type)
+    if (kline.data?.asset_type && kline.data.asset_type !== 'futures') {
+      onAssetType?.(kline.data.asset_type)
+    }
   }, [kline.data?.asset_type, onAssetType])
 
   const handleDateClick = useCallback((date: string) => {
@@ -184,8 +188,12 @@ export function StockPanel({
     setLinkedPrice(null)
   }, [symbol])
 
+  const isFutures = isFuturesSymbol(symbol)
   const latestRowDate = showIntraday && rows.length > 0 ? rows[rows.length - 1].date : null
-  const internalSelectedDate = userDateSelection?.symbol === symbol ? userDateSelection.date : latestRowDate
+  // 期货未手动点选历史K线时传 null，由后端解析当前活跃交易日 (P0-2)
+  const internalSelectedDate = userDateSelection?.symbol === symbol
+    ? userDateSelection.date
+    : (isFutures ? null : latestRowDate)
   const selectedDate = controlledSelectedDate === undefined ? internalSelectedDate : controlledSelectedDate
 
   const selectedIdx = selectedDate ? rows.findIndex(r => r.date === selectedDate) : -1
@@ -194,7 +202,7 @@ export function StockPanel({
     ? rows[selectedIdx - 1].close
     : undefined
   const intradayColumnVisible = showIntraday && !intradayDismissed && (
-    !!selectedDate || (renderer === 'lightweight' && customIndicators && kline.isPending)
+    isFutures || !!selectedDate || (renderer === 'lightweight' && customIndicators && kline.isPending)
   )
   const pairedCharts = renderer === 'lightweight' && customIndicators && intradayColumnVisible
   if (!symbol) return null
@@ -204,9 +212,12 @@ export function StockPanel({
 
   return (
     <div className={`${className ?? ''} ${renderer === 'lightweight' && customIndicators ? 'stock-chart-pair-container' : ''}`}>
+      {isFutures ? (
+        <FuturesInfoBar symbol={symbol} />
+      ) : (
       <StockInfoBar
         freshness={kline.data?.quote_freshness}
-        assetType={kline.data?.asset_type}
+        assetType={kline.data?.asset_type === 'futures' ? undefined : kline.data?.asset_type}
         symbol={symbol}
         showIdentity={showQuoteIdentity}
         name={name}
@@ -222,6 +233,7 @@ export function StockPanel({
         watchlistPending={watchlistPending}
         addedDate={addedDate}
       />
+      )}
 
       {customizerOpen && <StockInfoBarCustomizer onClose={() => setCustomizerOpen(false)} />}
 
@@ -260,11 +272,12 @@ export function StockPanel({
             >
               <X className="h-3 w-3" />
             </button>
-            {selectedDate ? (
+            {selectedDate || isFutures ? (
               <StockIntradayChart
                 alignedLayout={pairedCharts}
                 customIndicators={customIndicators}
                 symbol={symbol}
+                assetType={isFutures ? 'futures' : undefined}
                 renderer={renderer}
                 date={selectedDate}
                 height={renderer === 'lightweight' && !customIndicators ? dailyChartHeight(height, 1) : height}

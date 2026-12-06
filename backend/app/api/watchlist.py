@@ -13,6 +13,7 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from app.db_safe import quote_ident
+from app.futures.symbols import is_futures_symbol
 from app.market_time import CN_TZ, cn_today
 from app.price_limits import (
     daily_candle_events,
@@ -75,6 +76,7 @@ class AddRequest(BaseModel):
     symbol: str
     note: str = ""
     group_id: str | None = None
+    asset_type: str | None = None
 
 
 class BatchAddRequest(BaseModel):
@@ -82,6 +84,7 @@ class BatchAddRequest(BaseModel):
     note: str = ""
     group_id: str | None = None
     group_ids: list[str] | None = None
+    asset_type: str | None = None
 
 
 class GroupNameRequest(BaseModel):
@@ -129,7 +132,7 @@ def list_all(request: Request):
 @router.post("")
 def add_one(req: AddRequest, request: Request):
     try:
-        rows = watchlist.add(req.symbol, req.note, req.group_id)
+        rows = watchlist.add(req.symbol, req.note, req.group_id, asset_type=req.asset_type)
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     return {"symbols": _with_names(rows, request)}
@@ -143,6 +146,7 @@ def add_batch(req: BatchAddRequest, request: Request):
             req.note,
             group_id=req.group_id,
             group_ids=req.group_ids,
+            asset_type=req.asset_type,
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
@@ -518,7 +522,10 @@ def watchlist_enriched(
     t0 = time.perf_counter()
 
     repo = request.app.state.repo
-    entries = watchlist.list_symbols()
+    entries = [
+        r for r in watchlist.list_symbols()
+        if r.get("symbol") and not is_futures_symbol(r["symbol"])
+    ]
     symbols = [r["symbol"] for r in entries]
     if not symbols:
         return {"rows": [], "as_of": None, "elapsed_ms": 0,

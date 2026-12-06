@@ -4,7 +4,8 @@ import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
-import type { DailySummary } from '@/lib/intraday-chart'
+import { isFuturesSymbol, type DailySummary } from '@/lib/intraday-chart'
+import { useQuoteSubscription } from '@/lib/useQuoteSubscription'
 import type { ChartRenderer } from '@/lib/chart-types'
 
 const EChartsIntraday = lazy(() => import('./EChartsIntraday').then(m => ({ default: m.EChartsIntraday })))
@@ -15,6 +16,7 @@ interface Props {
   alignedLayout?: boolean
   customIndicators?: boolean
   symbol: string
+  assetType?: 'stock' | 'etf' | 'index' | 'futures'
   renderer?: ChartRenderer
   date: string | null
   height?: number
@@ -32,6 +34,7 @@ interface Props {
 export function StockIntradayChart({
   alignedLayout = false,
   symbol,
+  assetType,
   renderer = 'echarts',
   customIndicators = false,
   date,
@@ -47,12 +50,17 @@ export function StockIntradayChart({
 }: Props) {
   const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
+  const isFutures = assetType === 'futures' || isFuturesSymbol(symbol)
+
+  // Regression for P1-2: 期货分时 Tab 独立渲染本组件时保持焦点订阅租约与 SSE 分时刷新
+  useQuoteSubscription(symbol, isFutures && !date)
 
   const minute = useQuery({
     // 轮询上下文 (个股详情) 传 live: 当日盘中后端直接实时拉取最新K,
     // 避免读到分钟增量落盘的上一轮本地分区; 历史日期后端自行忽略 live。
+    // 期货允许 date == null，由后端返回当前活跃 trading_date (P0-2)
     ...klineMinuteQueryOptions(symbol, date ?? undefined, refetchIntervalMs != null),
-    enabled: !!symbol && !!date,
+    enabled: !!symbol && (isFutures || !!date),
     refetchInterval: minuteRefetchInterval(refetchIntervalMs),
   })
 
@@ -90,7 +98,7 @@ export function StockIntradayChart({
     onPriceHover?.(null)
   }, [date, onPriceHover])
 
-  if (!symbol || !date) return null
+  if (!symbol || (!isFutures && !date)) return null
 
   return (
     <div className={`${className ?? ''} ${alignedLayout ? 'stock-chart-stack' : ''}`} style={{ height: renderer === 'lightweight' && minuteRows.length > 0 ? undefined : height, minHeight: height, flexShrink: 0 }}>
@@ -157,13 +165,18 @@ export function StockIntradayChart({
             alignedLayout={alignedLayout}
             {...(customChart ? { chartNotice: partialNotice } : {})}
             {...(customChart ? { indicatorRevision: minute.dataUpdatedAt } : {})}
-            assetType={minute.data?.asset_type}
+            {...(renderer === 'echarts' ? {
+              sessionProfile: minute.data?.session_profile,
+              multiplier: minute.data?.multiplier,
+              priceTick: minute.data?.price_tick,
+            } : {})}
+            assetType={(minute.data?.asset_type ?? (isFutures ? 'futures' : undefined)) as any}
             symbol={symbol}
             data={minuteRows}
             height={chartHeight}
-            prevClose={minute.data?.prev_close ?? prevClose}
+            prevClose={minute.data?.pre_settlement ?? minute.data?.prev_close ?? prevClose}
             dailySummary={dailySummary}
-            date={date}
+            date={minute.data?.trading_date ?? minute.data?.date ?? date ?? undefined}
             priceLimit={minute.data?.price_limit ?? undefined}
             onPriceHover={onPriceHover}
             onPriceDoubleClick={onPriceDoubleClick}

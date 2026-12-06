@@ -1519,6 +1519,21 @@ def recompute_daily_symbols(
     复用正式的复权、历史股本、停牌及连板计算, 不用已有 enriched 作原始价格前缀。
     均线/MACD 等宽指标由现有读取链按新版本重新计算。
     """
+    if asset_type == "futures":
+        from app.indicators.futures_pipeline import compute_futures_enriched
+
+        daily_df = repo.get_futures_daily(symbols=symbols)
+        if daily_df.is_empty():
+            raise ValueError("没有可用于重算的原始期货日K")
+        instruments_df = repo.get_futures_instruments()
+        enriched_df, _degraded = compute_futures_enriched(daily_df, instruments_df=instruments_df)
+        affected = enriched_df.filter(pl.col("date") >= start) if start is not None else enriched_df
+        if not affected.is_empty():
+            repo.save_futures_enriched(affected)
+        if on_batch_done is not None:
+            on_batch_done(1, 1)
+        return len(affected)
+
     from app.repository import daily_dirname, enriched_dirname
     from app.services import daily_health, data_integrity, preferences
 

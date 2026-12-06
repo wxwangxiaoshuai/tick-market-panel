@@ -6,8 +6,9 @@ export function normalizeVolumeCompare(config: VolumeCompareConfig): VolumeCompa
   return { enabled: config?.enabled !== false, days: Math.max(1, Math.min(20, Math.round(Number(config?.days) || 1))) }
 }
 
-export const SUB_CHART_META = [
+export const SUB_CHART_META: Array<{ key: string; label: string; height: number; futuresOnly?: boolean }> = [
   { key: 'vol', label: '成交量', height: 84 },
+  { key: 'oi', label: '持仓量', height: 84, futuresOnly: true },
   { key: 'macd', label: 'MACD', height: 72 },
   { key: 'rsi', label: 'RSI', height: 72 },
   { key: 'kdj', label: 'KDJ', height: 72 },

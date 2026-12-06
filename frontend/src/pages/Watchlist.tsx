@@ -22,6 +22,7 @@ import { computeGroupPcts, loadGroupStatsConfig, type GroupStatsConfigPatch } fr
 import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
+import { FuturesQuotesPanel } from '@/components/FuturesQuotesPanel'
 import { QuoteFreshnessBadge } from '@/components/QuoteFreshnessBadge'
 import { toNavItems, uniqueBy, type NavItem } from '@/lib/listNav'
 import {
@@ -706,6 +707,7 @@ function minuteScopeFor(rows: { symbol: string; asset_type?: string }[]): string
 export function Watchlist() {
   const theme = useTheme()
   const qc = useQueryClient()
+  const [assetView, setAssetView] = useState<'equity' | 'futures'>('equity')
   const [viewMode, setViewMode] = useState<'table' | 'card'>(() => {
     return (storage.watchlistView.get('table') as 'table' | 'card')
   })
@@ -1452,6 +1454,25 @@ export function Watchlist() {
         title="自选"
         titleExtra={
           <span className="inline-flex items-center gap-1.5">
+            {/* 资产视图切换: 股票/ETF | 期货（独立成表，避免昨收/昨结与股/手口径混表） */}
+            <div className="flex items-center h-6 rounded-btn border border-border overflow-hidden mr-1">
+              {(['equity', 'futures'] as const).map(v => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setAssetView(v)}
+                  className={`h-full px-2 text-[11px] font-medium transition-colors cursor-pointer ${
+                    assetView === v
+                      ? 'bg-accent/15 text-accent'
+                      : 'text-muted hover:text-secondary hover:bg-elevated'
+                  }`}
+                >
+                  {v === 'equity' ? '股票/ETF' : '期货'}
+                </button>
+              ))}
+            </div>
+            {assetView === 'equity' && (
+            <>
             {/* 计数胶囊: 显示数/总数, mono 字体突出数字 */}
             <span className="inline-flex items-baseline gap-0.5 px-2 py-0.5 rounded-md bg-elevated/70 text-[11px]">
               <span className="font-mono font-semibold text-secondary tabular-nums">{sortedRows.length}</span>
@@ -1482,6 +1503,8 @@ export function Watchlist() {
                 <Filter className="h-2.5 w-2.5" />
                 已过滤 {hiddenCount}
               </span>
+            )}
+            </>
             )}
           </span>
         }
@@ -1634,6 +1657,20 @@ export function Watchlist() {
         onReorder={orderedIds => reorderGroup.mutateAsync(orderedIds).then(() => undefined)}
       />
 
+      {assetView === 'futures' ? (
+        <div className="flex-1 overflow-auto px-5 py-3">
+          <FuturesQuotesPanel
+            mode="watchlist"
+            groupId={selectedGroup}
+            onSelectContract={(sym, name, navList) => {
+              setPreviewSymbol(sym)
+              setPreviewName(name)
+              setPreviewNavList(navList)
+            }}
+          />
+        </div>
+      ) : (
+      <>
       {/* 筛选栏 */}
       {filterOpen && (
         <div className="px-5 py-2 border-b border-border bg-surface/50 max-h-[184px] overflow-y-auto">
@@ -2066,6 +2103,9 @@ export function Watchlist() {
       </div>
 
       {/* 清空确认弹窗 */}
+      </>
+      )}
+
       <AnimatePresence>
         {confirmClear && (
           <div className="fixed inset-0 z-50 flex items-center justify-center">

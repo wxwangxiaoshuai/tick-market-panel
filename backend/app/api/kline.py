@@ -8,7 +8,7 @@ import math
 from collections.abc import Callable
 from datetime import date, timedelta
 from functools import lru_cache, partial
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -253,7 +253,11 @@ def search_instruments(
         parts.append(df_t.with_columns([
             pl.col("symbol").cast(pl.Utf8).alias("symbol"),
             (pl.col("name").cast(pl.Utf8) if "name" in df_t.columns else pl.lit("")).alias("name"),
-            (pl.col("code").cast(pl.Utf8) if "code" in df_t.columns else pl.lit("")).alias("code"),
+            (
+                pl.col("code").cast(pl.Utf8)
+                if "code" in df_t.columns
+                else (pl.col("product_id").cast(pl.Utf8) if "product_id" in df_t.columns else pl.lit(""))
+            ).alias("code"),
             pl.lit(t).alias("asset_type"),
         ]).select(["symbol", "name", "code", "asset_type"]))
     if not parts:
@@ -485,6 +489,7 @@ def get_daily(
     start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
     end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    adjust: Literal["raw", "back_diff", "back_ratio"] = Query("raw", description="期货主连复权方式: raw | back_diff | back_ratio"),
 ):
     """读取本地 enriched 表中某只股票的日 K。
 
@@ -505,6 +510,10 @@ def get_daily(
         start = end - timedelta(days=days)
 
     asset_type = repo.resolve_asset_type(symbol)
+    if asset_type == "futures":
+        return _get_futures_daily(
+            request, repo, symbol, start=start, end=end, end_date=end_date, adjust=adjust,
+        )
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
     stock_name = stock_info.get("name")
 
@@ -619,6 +628,9 @@ def _latest_live_candle(
     refresh_asset: bool = True,
 ) -> dict | None:
     """从内存缓存读取单只标的的当日实时 enriched 行。"""
+
+    if asset_type == "futures":
+        return _latest_futures_live_candle(request, symbol)
 
     if asset_type == "stock":
         qs = getattr(request.app.state, "quote_service", None)
@@ -1206,6 +1218,8 @@ def get_minute(
     capset = request.app.state.capabilities
     raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
     asset_type = repo.resolve_asset_type(symbol)
+    if asset_type == "futures":
+        return _get_futures_minute(request, repo, symbol, trade_date=trade_date, live=live)
     stock_info = _get_stock_info(repo, symbol) if asset_type == "stock" else _get_asset_info(repo, symbol, asset_type)
     stock_name = stock_info.get("name")
 
@@ -2118,3 +2132,382 @@ async def rebuild_enriched(request: Request):
 import concurrent.futures as _cf
 
 _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
+
+
+# ====================================================================
+# 期货日K / 分时 / 实时蜡烛辅助（与 A 股链路彻底隔离）
+# ====================================================================
+
+def _futures_active_trading_date(repo) -> date:
+    from app.futures.sessions import build_unbounded_trading_day_fn, resolve_active_trading_date
+
+    is_td_fn = build_unbounded_trading_day_fn(repo.get_trading_dates())
+    return resolve_active_trading_date(cn_now(), is_trading_day_fn=is_td_fn)
+
+
+def _compute_futures_chart_indicators(df, *, adjusted: bool):
+    """在主连复权之后即时计算单合约技术指标 (MA/MACD/RSI/KDJ/BOLL)，避免跨口径混算。"""
+    import polars as pl
+
+    if df.is_empty():
+        return df
+
+    work = df.sort("date")
+    prev_close = pl.col("close").shift(1)
+    if adjusted:
+        change_pct = (
+            pl.when(prev_close.is_not_null() & (prev_close > 0))
+            .then((pl.col("close") - prev_close) / prev_close)
+            .otherwise(pl.lit(None, dtype=pl.Float64))
+            .alias("change_pct")
+        )
+    else:
+        pre_s = pl.col("pre_settlement") if "pre_settlement" in work.columns else pl.lit(None, dtype=pl.Float64)
+        base = pl.when(pre_s.is_not_null() & (pre_s > 0)).then(pre_s).otherwise(prev_close)
+        change_pct = (
+            pl.when(base.is_not_null() & (base > 0))
+            .then((pl.col("close") - base) / base)
+            .otherwise(pl.lit(None, dtype=pl.Float64))
+            .alias("change_pct")
+        )
+
+    ema12 = pl.col("close").ewm_mean(span=12, adjust=False)
+    ema26 = pl.col("close").ewm_mean(span=26, adjust=False)
+    dif = ema12 - ema26
+    dea = dif.ewm_mean(span=9, adjust=False)
+    hist = (dif - dea) * 2.0
+
+    diff = pl.col("close").diff()
+    gain = pl.when(diff > 0).then(diff).otherwise(0.0)
+    loss = pl.when(diff < 0).then(-diff).otherwise(0.0)
+
+    def _rsi_expr(n: int) -> pl.Expr:
+        avg_g = gain.ewm_mean(alpha=1.0 / n, adjust=False, min_samples=n)
+        avg_l = loss.ewm_mean(alpha=1.0 / n, adjust=False, min_samples=n)
+        return (
+            pl.when(avg_l == 0)
+            .then(pl.when(avg_g == 0).then(50.0).otherwise(100.0))
+            .otherwise(100.0 - 100.0 / (1.0 + avg_g / avg_l))
+            .alias(f"rsi_{n}")
+        )
+
+    low9 = pl.col("low").rolling_min(window_size=9, min_samples=1)
+    high9 = pl.col("high").rolling_max(window_size=9, min_samples=1)
+    rsv = (
+        pl.when(high9 > low9)
+        .then((pl.col("close") - low9) / (high9 - low9) * 100.0)
+        .otherwise(50.0)
+    )
+    kdj_k = rsv.ewm_mean(alpha=1.0 / 3.0, adjust=False)
+    kdj_d = kdj_k.ewm_mean(alpha=1.0 / 3.0, adjust=False)
+    kdj_j = 3.0 * kdj_k - 2.0 * kdj_d
+
+    boll_mid = pl.col("close").rolling_mean(window_size=20, min_samples=20)
+    boll_std = pl.col("close").rolling_std(window_size=20, min_samples=20, ddof=0)
+
+    return work.with_columns(
+        change_pct,
+        pl.col("close").rolling_mean(window_size=5, min_samples=5).alias("ma5"),
+        pl.col("close").rolling_mean(window_size=10, min_samples=10).alias("ma10"),
+        pl.col("close").rolling_mean(window_size=20, min_samples=20).alias("ma20"),
+        pl.col("close").rolling_mean(window_size=60, min_samples=60).alias("ma60"),
+        dif.alias("macd_dif"),
+        dea.alias("macd_dea"),
+        hist.alias("macd_hist"),
+        _rsi_expr(6),
+        _rsi_expr(14),
+        _rsi_expr(24),
+        kdj_k.alias("kdj_k"),
+        kdj_d.alias("kdj_d"),
+        kdj_j.alias("kdj_j"),
+        (boll_mid + 2.0 * boll_std).alias("boll_upper"),
+        boll_mid.alias("boll_mid"),
+        (boll_mid - 2.0 * boll_std).alias("boll_lower"),
+    )
+
+
+def _latest_futures_live_candle(request: Request, symbol: str) -> dict | None:
+    repo = request.app.state.repo
+    norm = symbol.strip().upper()
+    active_td = _futures_active_trading_date(repo)
+    active_td_str = active_td.isoformat()
+
+    qs = getattr(request.app.state, "quote_service", None)
+    if qs is not None and hasattr(qs, "get_futures_latest_quote"):
+        snap = qs.get_futures_latest_quote(norm)
+        if snap is not None and snap.get("trading_date") == active_td_str:
+            close_p = snap.get("last_price") or snap.get("close")
+            if close_p and close_p > 0:
+                return {
+                    "date": active_td_str,
+                    "symbol": norm,
+                    "open": snap.get("open") or close_p,
+                    "high": snap.get("high") or close_p,
+                    "low": snap.get("low") or close_p,
+                    "close": close_p,
+                    "volume": snap.get("volume"),
+                    "amount": snap.get("amount"),
+                    "open_interest": snap.get("open_interest"),
+                    "oi_change": snap.get("oi_change"),
+                    "pre_settlement": snap.get("pre_settlement"),
+                    "settlement_price": snap.get("settlement_price"),
+                    "limit_up_price": snap.get("limit_up_price"),
+                    "limit_down_price": snap.get("limit_down_price"),
+                    "change_pct": snap.get("change_pct"),
+                    "quote_ts": snap.get("quote_ts"),
+                    "is_live": True,
+                }
+
+    df = repo.get_futures_enriched(symbols=[norm], start_date=active_td, end_date=active_td)
+    if df.is_empty():
+        return None
+    row = df.sort("date").tail(1).to_dicts()[0]
+    row["date"] = str(row["date"])
+    row["is_live"] = True
+    return row
+
+
+def _get_futures_daily(
+    request: Request,
+    repo,
+    symbol: str,
+    *,
+    start: date,
+    end: date,
+    end_date: Optional[str],
+    adjust: Literal["raw", "back_diff", "back_ratio"],
+):
+    import polars as pl
+
+    from app.futures.rollover import apply_rollover_adjustment
+    from app.futures.specs import resolve_instrument_spec
+    from app.futures.symbols import normalize_futures_symbol, parse_futures_symbol
+
+    try:
+        norm = normalize_futures_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的期货合约代码: {symbol}") from exc
+
+    active_td = _futures_active_trading_date(repo)
+    effective_end = max(end, active_td) if (end_date is None or end >= cn_today()) else end
+
+    inst_df = repo.get_futures_instruments()
+    synced_row = None
+    if not inst_df.is_empty():
+        hit = inst_df.filter(pl.col("symbol") == norm).head(1)
+        if not hit.is_empty():
+            synced_row = hit.to_dicts()[0]
+    spec = resolve_instrument_spec(norm, synced=synced_row)
+    stock_info = {
+        "name": spec.name or norm,
+        "exchange": spec.exchange,
+        "product_id": spec.product_id,
+        "contract_type": spec.contract_type,
+        "multiplier": spec.multiplier,
+        "price_tick": spec.price_tick,
+        "session_profile": spec.session_profile,
+    }
+
+    fetch_start = start - timedelta(days=90)
+    df = repo.get_daily_asset("futures", norm, fetch_start, effective_end)
+    live_row = _latest_futures_live_candle(request, norm) if effective_end >= active_td else None
+    if live_row is not None:
+        live_date = date.fromisoformat(live_row["date"])
+        if df.is_empty():
+            from app.parquet import FUTURES_ENRICHED_STORAGE_SCHEMA
+
+            df = pl.DataFrame(
+                [{
+                    "symbol": norm,
+                    "date": live_date,
+                    "open": float(live_row["open"]),
+                    "high": float(live_row["high"]),
+                    "low": float(live_row["low"]),
+                    "close": float(live_row["close"]),
+                    "volume": float(live_row.get("volume") or 0.0),
+                    "amount": live_row.get("amount"),
+                    "raw_close": float(live_row["close"]),
+                    "raw_high": float(live_row["high"]),
+                    "raw_low": float(live_row["low"]),
+                    "open_interest": live_row.get("open_interest"),
+                    "settlement_price": live_row.get("settlement_price"),
+                    "pre_settlement": live_row.get("pre_settlement"),
+                    "oi_change": live_row.get("oi_change"),
+                    "limit_up_price": live_row.get("limit_up_price"),
+                    "limit_down_price": live_row.get("limit_down_price"),
+                    "quote_ts": live_row.get("quote_ts"),
+                }],
+                schema=FUTURES_ENRICHED_STORAGE_SCHEMA,
+            )
+        else:
+            without_live = df.filter(pl.col("date") != live_date)
+            live_record: dict = {}
+            for col, dtype in df.schema.items():
+                if col == "date":
+                    live_record[col] = live_date
+                elif col in ("raw_close", "raw_high", "raw_low"):
+                    src_col = col.removeprefix("raw_")
+                    live_record[col] = live_row.get(src_col)
+                else:
+                    live_record[col] = live_row.get(col)
+            live_df = pl.DataFrame([live_record], schema=df.schema)
+            df = pl.concat([without_live, live_df], how="vertical").sort("date")
+
+    adjust_applied = "raw"
+    adjust_fallback = False
+    parsed = parse_futures_symbol(norm)
+    if adjust in ("back_diff", "back_ratio") and parsed.contract_type == "main" and not df.is_empty():
+        rollover_df = repo.get_futures_rollover(main_symbol=norm)
+        if rollover_df.is_empty():
+            adjust_applied = "raw"
+            adjust_fallback = True
+        else:
+            df = apply_rollover_adjustment(df, rollover_df, method=adjust)
+            adjust_applied = adjust
+            adjust_fallback = False
+
+    if not df.is_empty():
+        df = _compute_futures_chart_indicators(df, adjusted=(adjust_applied != "raw"))
+        df = df.filter(pl.col("date") >= start)
+
+    rows = []
+    if not df.is_empty():
+        for r in df.to_dicts():
+            r["date"] = r["date"].isoformat() if isinstance(r.get("date"), date) else str(r.get("date"))
+            if live_row is not None and r["date"] == live_row["date"]:
+                r["is_live"] = True
+            rows.append(r)
+
+    resp = {
+        "symbol": norm,
+        "asset_type": "futures",
+        "name": stock_info["name"],
+        "stock_info": stock_info,
+        "rows": rows,
+        "source": "enriched",
+        "adjust_applied": adjust_applied,
+        "adjust_fallback": adjust_fallback,
+        "active_trading_date": active_td.isoformat(),
+        "quote_freshness": _daily_freshness(request, rows, effective_end),
+    }
+    return _gzip_payload(request, resp, pref_key="daily_batch_compress")
+
+
+def _get_futures_minute(
+    request: Request,
+    repo,
+    symbol: str,
+    *,
+    trade_date: date | None,
+    live: bool,
+):
+    import polars as pl
+
+    from app.futures.specs import resolve_instrument_spec
+    from app.futures.symbols import normalize_futures_symbol
+
+    try:
+        norm = normalize_futures_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的期货合约代码: {symbol}") from exc
+
+    active_td = _futures_active_trading_date(repo)
+    target_td = trade_date if trade_date is not None else active_td
+
+    inst_df = repo.get_futures_instruments()
+    synced_row = None
+    if not inst_df.is_empty():
+        hit = inst_df.filter(pl.col("symbol") == norm).head(1)
+        if not hit.is_empty():
+            synced_row = hit.to_dicts()[0]
+    spec = resolve_instrument_spec(norm, synced=synced_row)
+    stock_info = {
+        "name": spec.name or norm,
+        "exchange": spec.exchange,
+        "product_id": spec.product_id,
+        "contract_type": spec.contract_type,
+        "multiplier": spec.multiplier,
+        "price_tick": spec.price_tick,
+        "session_profile": spec.session_profile,
+    }
+
+    df = repo.get_futures_minute(target_td, symbols=[norm])
+    rows: list[dict] = []
+    if not df.is_empty():
+        for r in df.sort("datetime").to_dicts():
+            dt_val = r.get("datetime")
+            rows.append({
+                "datetime": dt_val.strftime("%Y-%m-%d %H:%M:%S") if hasattr(dt_val, "strftime") else str(dt_val),
+                "open": r.get("open"),
+                "high": r.get("high"),
+                "low": r.get("low"),
+                "close": r.get("close"),
+                "volume": r.get("volume"),
+                "amount": r.get("amount"),
+                "open_interest": r.get("open_interest"),
+            })
+
+    # Determine pre_settlement / limit prices (prefer live snapshot for active_td, then enriched/daily)
+    pre_settlement: float | None = None
+    prev_close: float | None = None
+    pre_settlement_degraded = False
+    limit_up: float | None = None
+    limit_down: float | None = None
+
+    qs = getattr(request.app.state, "quote_service", None)
+    if target_td == active_td and qs is not None and hasattr(qs, "get_futures_latest_quote"):
+        snap = qs.get_futures_latest_quote(norm)
+        if snap is not None and snap.get("trading_date") == active_td.isoformat():
+            pre_settlement = snap.get("pre_settlement")
+            pre_settlement_degraded = bool(snap.get("pre_settlement_degraded"))
+            limit_up = snap.get("limit_up_price")
+            limit_down = snap.get("limit_down_price")
+
+    if pre_settlement is None:
+        day_df = repo.get_daily_asset("futures", norm, target_td - timedelta(days=15), target_td)
+        if not day_df.is_empty():
+            today_rows = day_df.filter(pl.col("date") == target_td)
+            prev_rows = day_df.filter(pl.col("date") < target_td)
+            if not prev_rows.is_empty():
+                prev_close = prev_rows.sort("date").tail(1)["close"][0]
+            if not today_rows.is_empty():
+                tr = today_rows.tail(1).to_dicts()[0]
+                pre_settlement = tr.get("pre_settlement")
+                if limit_up is None:
+                    limit_up = tr.get("limit_up_price")
+                if limit_down is None:
+                    limit_down = tr.get("limit_down_price")
+            if pre_settlement is None and prev_close is not None and prev_close > 0:
+                pre_settlement_degraded = True
+
+    base_ref = pre_settlement if (pre_settlement is not None and pre_settlement > 0) else prev_close
+    price_limit = {
+        "rate": spec.limit_ratio,
+        "limit_up": limit_up,
+        "limit_down": limit_down,
+        "no_limit": spec.limit_ratio is None,
+        "source": "futures_spec",
+    }
+
+    return _gzip_payload(
+        request,
+        {
+            "symbol": norm,
+            "name": stock_info["name"],
+            "stock_info": stock_info,
+            "date": target_td.isoformat(),
+            "trading_date": target_td.isoformat(),
+            "active_trading_date": active_td.isoformat(),
+            "rows": rows,
+            "source": "local" if rows else "none",
+            "asset_type": "futures",
+            "session_profile": spec.session_profile,
+            "multiplier": spec.multiplier,
+            "price_tick": spec.price_tick,
+            "pre_settlement": pre_settlement,
+            "pre_settlement_degraded": pre_settlement_degraded,
+            "prev_close": base_ref,
+            "price_limit": price_limit,
+        },
+        pref_key="minute_batch_compress",
+    )
