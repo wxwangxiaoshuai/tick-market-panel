@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN" data-generated-by="my-render-design-html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>期货双向今昨仓与逐日盯市账务内核（F5）技术方案</title>
+  <link rel="stylesheet" href="../../_design/review-base.css">
+  <link rel="stylesheet" href="../../_design/project-theme.css">
+  <script defer src="../../_design/review-runtime.js"></script>
+</head>
+<body data-layout="sidebar">
+  <header class="doc-topbar">
+    <div class="brand-id">
+      <img src="../../../frontend/public/favicon.svg" alt="" width="24" height="24">
+      <span>Tick Stock Panel · 技术方案审阅</span>
+    </div>
+    <div class="topbar-right">
+      <nav class="doc-nav" data-toc aria-label="章节导航">
+        <a href="#sec-arch">设计原则与架构</a>
+        <a href="#sec-data">数据结构</a>
+        <a href="#sec-flow">核心流程与公式</a>
+        <a href="#sec-api">接口与模块抽象</a>
+        <a href="#sec-code">变更文件与核心代码</a>
+        <a href="#sec-summary">方案小结</a>
+      </nav>
+    </div>
+  </header>
+  <div class="doc-shell">
+    <main id="main-content">
+      <section class="hero" aria-labelledby="doc-title">
+        <div>
+          <h1 id="doc-title">期货双向今昨仓与逐日盯市账务内核（F5）</h1>
+          <p class="hero-lead">构建无磁盘 I/O、无网络依赖、无隐式时钟的纯内存账务内核 <code>backend/app/futures/accounting.py</code>，统一 F6 回测引擎与 F7 模拟盘的双向今昨仓、单/双边保证金、量纲隔离差异手续费、交易日状态机守卫、盘后逐日盯市无负债结算与锁仓确定性强平口径。</p>
+        </div>
+        <figure class="hero-graphic">
+          <div class="svg-stage">
+            <svg viewBox="0 0 560 220" width="100%" height="auto" role="img" aria-label="F5 期货账务内核核心关系图">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--doc-brand)"/>
+                </marker>
+              </defs>
+              <rect x="14" y="24" width="130" height="72" rx="10" fill="none" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="79" y="54" text-anchor="middle" font-size="13" font-weight="600" fill="var(--doc-text)">F6 回测 / F7 模拟盘</text>
+              <text x="79" y="75" text-anchor="middle" font-size="11" fill="var(--doc-muted)">显式指令 / 净持仓目标</text>
+
+              <rect x="14" y="128" width="130" height="68" rx="10" fill="none" stroke="var(--doc-muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <text x="79" y="156" text-anchor="middle" font-size="12" font-weight="600" fill="var(--doc-text)">F1 复用基座</text>
+              <text x="79" y="176" text-anchor="middle" font-size="11" fill="var(--doc-muted)">specs / symbols</text>
+
+              <rect x="190" y="14" width="186" height="192" rx="12" fill="none" stroke="var(--doc-brand)" stroke-width="2"/>
+              <text x="283" y="38" text-anchor="middle" font-size="13" font-weight="700" fill="var(--doc-brand)">FuturesAccount 纯计算内核</text>
+              <line x1="206" y1="48" x2="360" y2="48" stroke="var(--doc-border)" stroke-width="1"/>
+              <text x="283" y="70" text-anchor="middle" font-size="11.2" fill="var(--doc-text)">双向今昨仓 + 交易日状态机</text>
+              <text x="283" y="94" text-anchor="middle" font-size="11.2" fill="var(--doc-text)">tick 滑点 + 量纲隔离费率降级</text>
+              <text x="283" y="118" text-anchor="middle" font-size="11.2" fill="var(--doc-text)">单/双边保证金 + 成交后可用校验</text>
+              <text x="283" y="142" text-anchor="middle" font-size="11.2" fill="var(--doc-text)">两阶段原子逐日盯市（含空仓）</text>
+              <text x="283" y="166" text-anchor="middle" font-size="11.2" fill="var(--doc-text)">锁仓大边/成对强平 + 事件重放</text>
+              <text x="283" y="190" text-anchor="middle" font-size="10.8" fill="var(--doc-muted)">多合约缺价 Fail-Closed / Stale 标</text>
+
+              <rect x="418" y="24" width="128" height="72" rx="10" fill="none" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="482" y="53" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--doc-text)">双口径快照</text>
+              <text x="482" y="74" text-anchor="middle" font-size="11" fill="var(--doc-muted)">当日盯市 / 累计逐笔</text>
+
+              <rect x="418" y="128" width="128" height="68" rx="10" fill="none" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="482" y="156" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--doc-text)">风控与日终报告</text>
+              <text x="482" y="176" text-anchor="middle" font-size="11" fill="var(--doc-muted)">强平清单 / 权益守恒</text>
+
+              <line x1="144" y1="60" x2="188" y2="60" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="144" y1="162" x2="188" y2="162" stroke="var(--doc-muted)" stroke-width="1.4" marker-end="url(#arr)"/>
+              <line x1="376" y1="60" x2="416" y2="60" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="376" y1="162" x2="416" y2="162" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+            </svg>
+          </div>
+          <figcaption>纯内存单模块隔离：复用 F1 规格与代码规范化，为 F6/F7 提供唯一账务真源</figcaption>
+        </figure>
+      </section>
+
+      <div class="sections-flow">
+        <section id="sec-arch">
+          <h2><span data-icon="architecture" aria-hidden="true"></span>设计原则与整体架构</h2>
+          <ul>
+            <li><strong>唯一账务真源与零副作用</strong>：仅依赖标准库、<code>app.futures.specs.FuturesInstrument</code> 与 <code>app.futures.symbols.normalize_futures_symbol</code>；零磁盘/网络 I/O、零 <code>datetime.now()</code>、零 DataFrame 开销（单次调用 <code>&lt; 0.1ms</code>）。</li>
+            <li><strong>Fail-Closed 金融边界与交易日守卫</strong>：缺失乘数、保证金率、滑点跳价、多合约市价或双重缺失结算价/收盘价时一律拒单或抛错；跨日未结转今仓/盈亏拒 <code>UNSETTLED_PRIOR_DAY</code>，已结算日下单拒 <code>STALE_TRADE_DATE</code>，重复结算抛 <code>ValueError</code>。</li>
+            <li><strong>文华财经 / CTP 双口径权益守恒</strong>：任意时刻保证 <code>dynamic_equity == settled_balance + realized_mtm_pnl_today + mtm_unrealized_today - fees_today</code> 且无出入金时 <code>dynamic_equity - initial_capital == cumulative_realized_open_pnl + open_unrealized - cumulative_fees</code>（误差 <code>&lt;= 1e-6</code>）。</li>
+            <li><strong>A 股零回归</strong>：完全隔离于 <code>backend/app/futures/</code>，不修改存量 <code>backtest/</code> 与 <code>strategy/paper.py</code>。</li>
+          </ul>
+
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>F5 账务内核模块依赖与职责边界</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>flowchart LR
+    accTitle: F5 账务内核模块边界
+    F6["F6: futures_simulator.py&lt;br/&gt;多空保证金回测"]
+    F7["F7: paper_futures.py&lt;br/&gt;期货模拟盘与重放"]
+    subgraph Kernel["backend/app/futures/accounting.py"]
+      Cfg["FuturesAccountConfig&lt;br/&gt;(量纲隔离默认费率)"]
+      Acc["FuturesAccount 状态机&lt;br/&gt;(含交易日守卫)"]
+      Exec["apply_order / apply_net_target"]
+      Val["snapshot / assess_risk / plan_force_liquidation"]
+      Settle["settle_day 两阶段原子提交"]
+      Replay["to_dict / from_dict / replay_events"]
+    end
+    Specs["specs.py (FuturesInstrument)"]
+    Syms["symbols.py (normalize_futures_symbol)"]
+    F6 --&gt; Exec &amp; Val &amp; Settle
+    F7 --&gt; Exec &amp; Val &amp; Settle &amp; Replay
+    Cfg --&gt; Acc
+    Acc --&gt; Exec &amp; Val &amp; Settle &amp; Replay
+    Exec &amp; Val &amp; Settle --&gt; Specs
+    Exec &amp; Replay --&gt; Syms</pre></details>
+          </figure>
+        </section>
+
+        <section id="sec-data">
+          <h2><span data-icon="database" aria-hidden="true"></span>数据结构设计</h2>
+          <p>所有配置、成交、估值快照、风控与结算输出均采用 <code>frozen=True</code> 的标准 <code>dataclass</code>，仅 <code>FuturesAccount</code> 与其内部 <code>FuturesPosition</code> 为可变状态机。</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>类型</th><th>核心字段</th><th>关键不变量与约束</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>FuturesAccountConfig</code></td><td><code>initial_capital</code>, <code>lock_margin_mode</code>(<code>"max_side"</code>|<code>"both_sides"</code>), <code>warning_ratio=0.80</code>, <code>force_close_ratio=1.00</code>, <code>fee_multiplier=1.0</code>, <code>default_per_lot_fee=0.0</code>, <code>default_by_amount_fee=0.0</code></td><td><code>initial_capital &gt; 0</code>，<code>0 &lt; warning_ratio &lt;= force_close_ratio</code>，费率乘数与两个量纲隔离兜底费率 <code>&gt;= 0</code></td></tr>
+                <tr><td><code>FuturesPosition</code></td><td><code>symbol</code>, <code>side</code>(<code>"long"</code>|<code>"short"</code>), <code>today_qty</code>, <code>yd_qty</code>, <code>open_avg_price</code>, <code>today_open_avg</code>, <code>prev_settlement</code></td><td>仅存有效持仓（<code>total_qty &gt; 0</code>）；<code>today_qty == 0 &lt;=&gt; today_open_avg is None</code>；<code>yd_qty == 0 &lt;=&gt; prev_settlement is None</code></td></tr>
+                <tr><td><code>FuturesAccount</code></td><td><code>config</code>, <code>settled_balance</code>, <code>realized_mtm_pnl_today</code>, <code>fees_today</code>, <code>cumulative_realized_open_pnl</code>, <code>cumulative_fees</code>, <code>positions</code>, <code>current_trade_date</code>, <code>last_settled_date</code></td><td><code>settled_balance</code> 仅在初始化与 <code>settle_day</code> 更新；<code>last_settled_date</code> 单调递增；任意时刻满足双口径权益守恒</td></tr>
+                <tr><td><code>FillRecord</code> / <code>OrderRejection</code> / <code>OrderExecutionResult</code></td><td>成交价、滑点、平昨/平今手数、开/平昨/平今费用细分、<code>fee_fallback</code>、双口径已实现盈亏；7 类拒单码（含 <code>STALE_TRADE_DATE</code> / <code>UNSETTLED_PRIOR_DAY</code>）；<code>stale_mark_symbols</code></td><td>无成交拒单时 <code>snapshot=None</code>；有成交（含反手部分成功：平仓成、开仓拒，<code>accepted=False</code>）及 no-op 返回最新 <code>AccountSnapshot</code></td></tr>
+                <tr><td><code>AccountSnapshot</code> / <code>PositionSnapshot</code> / <code>RiskAssessment</code></td><td>静态权益、动态权益、占用保证金、可用资金、当日盯市浮盈/已实现、累计逐笔浮盈、<code>risk_ratio</code>、预警/强平/穿仓标志、<code>margin_deficit</code>、<code>stale_mark_symbols</code></td><td>只读快照，持仓列表按 <code>(symbol, side)</code> 升序排列保证确定性</td></tr>
+                <tr><td><code>ForceCloseInstruction</code> / <code>DailySettlementResult</code></td><td>强平指令（合约、方向、手数、今昨拆分、预计费用、预测风险度）；日终报告（<code>mark_basis</code> 映射、结转前后静态权益与风险度）</td><td>强平计划纯读不改账户；日终结算支持空仓结转，缺失结算价时显式降级为 <code>close</code> 并标 <code>"close_fallback"</code></td></tr>
+                <tr><td><code>FillEvent</code> / <code>SettlementEvent</code></td><td><code>FillEvent(trade_date, symbol, action, qty, fill_price, commission, ...)</code>、<code>SettlementEvent(trade_date, prices)</code></td><td>支持无损事件流重放，跳过保证金复检但强制校验仓位与今昨仓拆扣一致</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-flow">
+          <h2><span data-icon="flow" aria-hidden="true"></span>核心流程与关键公式</h2>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>交易日守卫、净持仓拆腿与成交后可用资金模拟校验流程</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>flowchart TD
+    accTitle: 净持仓拆腿与资金校验流程
+    A["apply_net_target(symbol, target_net_qty)"] --&gt; G0{"交易日守卫 &amp;&lt;br/&gt;规格/价格校验"}
+    G0 --&gt;|"已结算日/倒退"| R0["拒单 STALE_TRADE_DATE"]
+    G0 --&gt;|"跨日未结转"| R1["拒单 UNSETTLED_PRIOR_DAY"]
+    G0 --&gt;|"通过"| B{"存在对向仓位（含锁仓）?"}
+    B --&gt;|"是"| C["腿1: apply_order(平对向仓, 优先平昨)"]
+    C --&gt; D{"腿1成功?"}
+    D --&gt;|"否"| E["拒单返回, 状态不变"]
+    D --&gt;|"是 (释放保证金)"| F{"同向需加仓/减仓?"}
+    B --&gt;|"否"| F
+    F --&gt;|"需加仓"| G["腿2: apply_order(开新仓)&lt;br/&gt;模拟成交后可用资金 &gt;= -1e-9"]
+    G --&gt;|"充足"| I["记账返回 accepted=True"]
+    G --&gt;|"不足"| J["不回滚腿1! 返回 accepted=False&lt;br/&gt;fills=(腿1,), rejection=INSUFFICIENT_MARGIN"]
+    F --&gt;|"需减仓/持平"| K["平多余仓位或 no-op, accepted=True"]</pre></details>
+          </figure>
+          <ul>
+            <li><strong>滑点与 <code>price_tick</code> 对齐</strong>：买方向 <code>+slippage_ticks * price_tick</code>，卖方向 <code>-slippage_ticks * price_tick</code>；使用标量 <code>Decimal</code> 消除浮点尾数并校验 <code>fill_price &gt; 0</code>。</li>
+            <li><strong>量纲隔离费率降级链</strong>：按 <code>spec.fee_type</code> 严格隔离默认费率（<code>per_lot</code> 用 <code>default_per_lot_fee</code>，<code>by_amount</code> 用 <code>default_by_amount_fee</code>）；平今按 <code>close_today_fee -&gt; close_fee -&gt; 对应量纲默认费率</code>，降级必打标 <code>fee_fallback=True</code>。</li>
+            <li><strong>多合约缺价写前预校验与成交后可用资金校验</strong>：<code>apply_order</code> 无论开平仓均在修改状态前预校验全部持仓 <code>specs</code> / <code>mark_prices</code>（默认缺价抛 <code>ValueError</code> 零污染，<code>allow_stale_mark=True</code> 按固定先多后空顺序回退基准价并记入 <code>stale_mark_symbols</code>）；开仓前用模拟成交后 <code>post_trade_available_cash &gt;= -1e-9</code> 一次性覆盖新增保证金、手续费、滑点瞬时价差与 <code>lock_margin_mode</code> 净变化。</li>
+            <li><strong>两阶段原子日终结算与严格交易日守卫</strong>：先校验 <code>trade_date &gt; last_settled_date</code> 且当 <code>current_trade_date</code> 非空时必须 <code>trade_date == current_trade_date</code>（拦截重复结算、日期倒退与跨日漏结算）；空仓允许 <code>prices={}</code> 并照常划转当日盈亏与手续费；有持仓时阶段 1 全量校验所有持仓规格与有效价格（<code>settlement_price</code> 优先，降级 <code>close</code>，双缺抛 <code>ValueError</code> 且零污染）；阶段 2 划转并结转今仓为昨仓，<strong>永久保留 <code>open_avg_price</code></strong>。</li>
+            <li><strong>锁仓确定性只读强平计划</strong>：入口校验 <code>slippage_ticks &gt; 0</code> 时全部持仓须有有效 <code>price_tick</code>（<code>fill_price &lt;= 0</code> 抛 <code>ValueError</code>），循环前冻结 <code>resolved_marks</code> 防止回退价跳变；在轻量副本上按合约占用保证金降序推进，<code>max_side</code> 下不等手先平大边（可合并），等手时成对生成平多 1 手 + 平空 1 手（不跨阶段合并，第 1 条为中间态、第 2 条为释放态风险度），原账户零修改。</li>
+          </ul>
+        </section>
+
+        <section id="sec-api">
+          <h2><span data-icon="module" aria-hidden="true"></span>接口与模块抽象</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>入口</th><th>职责</th><th>关键失败与副作用语义</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>FuturesAccount.apply_order(...)</code></td><td>执行 8 类显式开平指令（含锁仓、显式平今/平昨）</td><td>写前预校验全部持仓规格与市价（零脏状态）；违规拒单且 <code>snapshot=None</code>，缺他合约市价默认抛 <code>ValueError</code></td></tr>
+                <tr><td><code>FuturesAccount.apply_net_target(...)</code></td><td>按带符号 <code>target_net_qty</code> 拆解为先平对向再调目标方向</td><td>兼容反手与双向锁仓收敛；<code>target=0</code> 双持固定先平多再平空；no-op 不改 <code>current_trade_date</code>；反手平仓后开仓拒单不回滚</td></tr>
+                <tr><td><code>FuturesAccount.snapshot(...)</code></td><td>输出双口径盈亏与文华标准资金栏快照</td><td>纯读无副作用；缺市价默认抛 <code>ValueError</code>，<code>allow_stale_mark=True</code> 固定先多后空回退并列出 <code>stale_mark_symbols</code></td></tr>
+                <tr><td><code>FuturesAccount.assess_risk(...)</code></td><td>计算风险度、预警/强平/穿仓与资金缺口</td><td>纯读；穿仓或零权益持仓返回 <code>risk_ratio = inf</code></td></tr>
+                <tr><td><code>FuturesAccount.plan_force_liquidation(...)</code></td><td>生成确定性建议强平指令列表（含 <code>slippage_ticks</code>）</td><td>入口校验 <code>price_tick</code> 并冻结 <code>resolved_marks</code>，支持 <code>max_side</code> 大边优先与成对平仓，绝不修改原账户</td></tr>
+                <tr><td><code>FuturesAccount.settle_day(...)</code></td><td>执行盘后逐日盯市无负债结算与今昨仓结转</td><td>严格交易日守卫（拦截跨日漏结算）+ 两阶段原子提交，支持空仓结转，双重缺价抛 <code>ValueError</code> 且零污染</td></tr>
+                <tr><td><code>to_dict()</code> / <code>from_dict()</code> / <code>replay_events()</code></td><td>JSON 快照序列化与历史成交/结算事件重放</td><td><code>from_dict</code> 校验版本/日期序/有限数；<code>apply_fill_event</code> 校验失败统一抛 <code>ValueError</code>，跳过保证金复检</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="sec-code">
+          <h2><span data-icon="code" aria-hidden="true"></span>变更文件与核心代码设计</h2>
+          <pre><code class="language-diff">+ backend/app/futures/accounting.py          # 新增：期货双向今昨仓与逐日盯市纯计算账务内核
+! backend/app/futures/__init__.py            # 修改：补充导出 accounting.py 公开符号
++ backend/tests/test_futures_accounting.py   # 新增：覆盖 AC-01 ~ AC-13 与性能基准的离线单测</code></pre>
+
+          <p><strong>拟议核心代码骨架（设计示意，尚未写入生产源码）</strong>：展示量纲隔离费率降级、交易日状态机守卫与 <code>max_side</code> 锁仓大边/成对强平选腿逻辑。</p>
+          <pre><code class="language-python">def _check_order_trade_date(account: FuturesAccount, trade_date: date) -&gt; RejectReason | None:
+    if account.last_settled_date is not None and trade_date &lt;= account.last_settled_date:
+        return "STALE_TRADE_DATE"
+    if account.current_trade_date is not None:
+        if trade_date &lt; account.current_trade_date:
+            return "STALE_TRADE_DATE"
+        if trade_date &gt; account.current_trade_date:
+            has_unsettled = (
+                any(pos.today_qty &gt; 0 for pos in account.positions.values())
+                or abs(account.realized_mtm_pnl_today) &gt; _EPS
+                or abs(account.fees_today) &gt; _EPS
+            )
+            if has_unsettled:
+                return "UNSETTLED_PRIOR_DAY"
+    return None
+
+
+def _select_liquidation_step(sim: FuturesAccount, snap: AccountSnapshot):
+    if sim.config.lock_margin_mode == "max_side":
+        sym = min(snap.contract_margins, key=lambda s: (-snap.contract_margins[s], s))
+        long_qty = sim.positions[(sym, "long")].total_qty if (sym, "long") in sim.positions else 0
+        short_qty = sim.positions[(sym, "short")].total_qty if (sym, "short") in sim.positions else 0
+        if long_qty &gt; short_qty:
+            return [(sym, "long", "close_long")], True
+        if short_qty &gt; long_qty:
+            return [(sym, "short", "close_short")], True
+        # 完全锁仓等手：成对平多 1 手 + 平空 1 手，确保保证金实际释放
+        return [(sym, "long", "close_long"), (sym, "short", "close_short")], False
+    top = min(snap.positions, key=lambda p: (-p.used_margin_single_side, p.symbol, p.side))
+    return [(top.symbol, top.side, "close_long" if top.side == "long" else "close_short")], True</code></pre>
+        </section>
+
+        <section id="sec-summary">
+          <h2><span data-icon="summary" aria-hidden="true"></span>方案小结</h2>
+          <p>本方案以最小单模块 <code>backend/app/futures/accounting.py</code> 完整收口中国期货双向今昨仓、单/双边保证金、量纲隔离差异手续费、双口径盈亏与逐日盯市结算，无任何外部 I/O 与 A 股耦合。关键设计取舍在于：以交易日状态机守卫杜绝跨日未结算污染；以成交后可用资金模拟校验覆盖滑点瞬时价差与锁仓净增保证金；在 <code>max_side</code> 锁仓强平中采用大边优先与等手成对平仓避免保证金零释放；仅在滑点对齐处使用标量 <code>Decimal</code> 兼顾精度与高频回测性能。</p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
