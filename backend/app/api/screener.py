@@ -558,10 +558,9 @@ def run_preset(req: PresetRequest, request: Request):
         raise HTTPException(status_code=status_code, detail=str(e)) from e
 
     safe_data = _safe(asdict(result))
-    if req.timeframe == "1d":
-        # 数据不足提示随结果返回并写入盘后缓存 (#303); 分钟周期结果不写入盘后缓存
-        # (strategy_cache 是日线语义, as_of/updated_at 混入分钟结果会污染页面秒加载路径),
-        # 分钟策略数据源也与日线 enriched 历史无关, 不提示。
+    if req.timeframe == "1d" and req.asset_type == "stock":
+        # 数据不足提示随结果返回并写入盘后缓存 (#303); 分钟周期与非股票资产(ETF/期货)
+        # 不写入股票专用的 strategy_cache.json，防止夜盘期货 as_of 覆盖清空 A 股盘后缓存。
         warnings = _coverage_warnings(
             svc, as_of, engine=engine, strategy_ids=[req.strategy_id],
             params_map={req.strategy_id: params},

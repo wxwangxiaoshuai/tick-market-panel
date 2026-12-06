@@ -26,7 +26,7 @@ import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 
 const TYPE_LABEL: Record<string, string> = {
   signal: '信号', price: '价格/涨跌', market: '市场异动', strategy: '策略监控', sector: '板块监控',
-  abnormal: '异动监控', volume_delta: '轮询放量', date: '日期提醒',
+  abnormal: '异动监控', volume_delta: '轮询放量', date: '日期提醒', futures_lifecycle: '到期/换月',
 }
 
 /** 严重级别 → 左侧色条 + 图标 */
@@ -44,6 +44,7 @@ const SOURCE_BADGE_STYLE: Record<string, string> = {
   abnormal: 'bg-orange-500/10 text-orange-500 border-orange-500/20 dark:text-orange-400',
   volume_delta: 'bg-rose-500/10 text-rose-400 border-rose-500/20 dark:text-rose-300',
   date:     'bg-violet-500/10 text-violet-500 border-violet-500/20 dark:text-violet-300',
+  futures_lifecycle: 'bg-amber-500/10 text-amber-500 border-amber-500/20 dark:text-amber-300',
 }
 
 /**
@@ -52,6 +53,20 @@ const SOURCE_BADGE_STYLE: Record<string, string> = {
 function renderMessage(source: string, message: string) {
   if (source !== 'strategy') {
     return <span className="text-secondary">{message}</span>
+  }
+  const mf = message.match(/^(策略「)([^」]+)(」触发)(开多|平多|开空|平空)(信号.*)$/)
+  if (mf) {
+    const [, pre, strategyName, mid, dir, post] = mf
+    const isBear = dir === '开空' || dir === '平多'
+    return (
+      <>
+        <span className="text-foreground/80">{pre}</span>
+        <span className="text-amber-400 font-medium">{strategyName}</span>
+        <span className="text-foreground/80">{mid}</span>
+        <span className={isBear ? 'text-bear font-medium' : 'text-danger font-medium'}>{dir}</span>
+        <span className="text-foreground/80">{post}</span>
+      </>
+    )
   }
   const m = message.match(/^(策略「)([^」]+)(」)(新入选|进入|移出)( .*)$/)
   if (!m) return <span className="text-foreground">{message}</span>
@@ -137,7 +152,7 @@ export function Monitor() {
   }, [searchParams, setSearchParams])
 
   // 触发记录: 过滤 + 统计 (提升到主组件, 供 header 行使用)
-  const [filter, setFilter] = useState<'all' | 'strategy' | 'signal' | 'price' | 'market' | 'sector' | 'abnormal' | 'volume_delta' | 'date'>('all')
+  const [filter, setFilter] = useState<'all' | 'strategy' | 'signal' | 'price' | 'market' | 'sector' | 'abnormal' | 'volume_delta' | 'date' | 'futures_lifecycle'>('all')
   const [confirmClear, setConfirmClear] = useState(false)
   const [confirmClearRules, setConfirmClearRules] = useState(false)
 
@@ -224,7 +239,7 @@ export function Monitor() {
               <SectionHeader icon={BellRing} title="触发记录" />
               {/* 过滤标签 — 单行横向滚动, 不折行 (缩放/窄窗口下保持一行) */}
               <div className="flex min-w-0 flex-nowrap items-center gap-0.5 overflow-x-auto [&>button]:shrink-0">
-                {(['all', 'strategy', 'signal', 'price', 'market', 'sector', 'abnormal', 'volume_delta', 'date'] as const).map(f => (
+                {(['all', 'strategy', 'signal', 'price', 'market', 'sector', 'abnormal', 'volume_delta', 'date', 'futures_lifecycle'] as const).map(f => (
                   <button
                     key={f}
                     onClick={() => setFilter(f)}
@@ -449,6 +464,11 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                     return (
                       <>
                         <div className="flex items-center gap-2 flex-wrap">
+                          {ev.asset_type === 'futures' && (
+                            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-amber-500">
+                              期货
+                            </span>
+                          )}
                           {ev.symbol && (() => {
                             const board = boardTag(ev.symbol)
                             return (
@@ -564,6 +584,16 @@ function AlertsList({ alertsQuery, confirmClear, setConfirmClear, total, enterTs
                             return dotIdx >= 0 ? rn.slice(dotIdx + 3) : (rn || (TYPE_LABEL[ev.source] ?? ev.source))
                           })()}
                         </span>
+                        {ev.asset_type === 'futures' && (
+                          <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-amber-500">
+                            期货
+                          </span>
+                        )}
+                        {ev.trading_date && (
+                          <span className="font-mono text-[9px] text-muted">
+                            交易日 {ev.trading_date}
+                          </span>
+                        )}
                       </div>
                       {/* 详情行: 实际命中信号为主 (有 signals 时); 无 truth 命中则回退条件摘要 */}
                       {ev.signals && ev.signals.length > 0 ? (
@@ -840,6 +870,9 @@ function RulesList({ rulesQuery, onEdit }: {
                   )}
                   {r.asset_type === 'index' && (
                     <span className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold bg-sky-500/10 text-sky-400">指数</span>
+                  )}
+                  {r.asset_type === 'futures' && (
+                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold bg-amber-500/10 text-amber-500">期货</span>
                   )}
                   {/* 个股类型: 直接显示可点击的代码+名称; 分组类型: 分组chip跳自选页; 其他类型显示规则名 */}
                   {r.scope === 'symbols' && r.symbols.length > 0 ? (

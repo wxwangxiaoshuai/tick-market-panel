@@ -64,6 +64,9 @@ ALLOWED_FIELDS: frozenset[str] = frozenset({
     "rsi_6", "rsi_14", "rsi_24",
     # 异动偏离 (交易所异动规则口径, 运行时列)
     "deviate_3d", "deviate_10d", "deviate_30d",
+    # 期货专属行情与持仓字段 (BR-04)
+    "open_interest", "oi_change", "oi_change_pct",
+    "pre_settlement", "settlement_price",
 })
 
 # 运算符 → Polars 表达式构造器（输入 col_expr, value）

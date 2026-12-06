@@ -15,6 +15,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 SEEDS_DIR = Path(__file__).resolve().parent / "seeds"
+FUTURES_SEEDS_DIR = Path(__file__).resolve().parent / "seeds_futures"
 
 
 def _has_upgrade_traces(data_dir: Path) -> bool:
@@ -76,4 +77,45 @@ def seed_missing_builtins(data_dir: Path) -> int:
     marker.write_text(f"seeded: {written}\n", encoding="utf-8")
     if written:
         logger.info("strategy seeds: wrote %d builtin strategies to custom", written)
+    return written
+
+
+def seed_futures_builtins(data_dir: Path) -> int:
+    """将预置期货多空种子策略一次性种入 data/strategies/custom（幂等标记 .futures_seeded_v1）。
+
+    与股票去内置化迁移（.seeded_v1）完全解耦：无论新装还是已有环境，首次运行都会
+    把通用期货种子策略（零品种硬编码）写入 custom 目录；已存在同名文件不覆盖，
+    用户删除后重启不复活。
+    """
+    custom_dir = data_dir / "strategies" / "custom"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    marker = custom_dir / ".futures_seeded_v1"
+    if marker.exists():
+        return 0
+
+    if not FUTURES_SEEDS_DIR.is_dir():
+        marker.write_text("skipped: no seeds_futures dir\n", encoding="utf-8")
+        return 0
+
+    from app.strategy.ai_generator import AIStrategyGenerator
+
+    written = 0
+    for seed in sorted(FUTURES_SEEDS_DIR.glob("*.py")):
+        if seed.name.startswith("_"):
+            continue
+        target = custom_dir / seed.name
+        if target.exists():
+            continue
+        code = seed.read_text(encoding="utf-8")
+        try:
+            AIStrategyGenerator._validate_safety(code)
+        except (ValueError, SyntaxError) as e:
+            logger.warning("futures strategy seed %s skipped (validation): %s", seed.name, e)
+            continue
+        target.write_text(code, encoding="utf-8")
+        written += 1
+
+    marker.write_text(f"seeded: {written}\n", encoding="utf-8")
+    if written:
+        logger.info("futures strategy seeds: wrote %d builtin strategies to custom", written)
     return written

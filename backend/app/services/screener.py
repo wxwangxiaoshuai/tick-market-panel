@@ -45,16 +45,83 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
 
 
 # ── 进程级历史数据缓存 (避免 run_all 每次重新扫描 parquet + 计算指标) ──
-_history_cache: dict[tuple[str, date, int], tuple[float, pl.DataFrame]] = {}
+_history_cache: dict[tuple[str, date, int, str], tuple[float, pl.DataFrame, tuple[str, ...]]] = {}
 _HISTORY_CACHE_TTL = 120.0  # 秒
+
+_FUTURES_READ_COLS: list[str] = [
+    "symbol", "date", "open", "high", "low", "close", "volume", "amount",
+    "raw_close", "raw_high", "raw_low",
+    "open_interest", "settlement_price", "pre_settlement", "oi_change",
+    "limit_up_price", "limit_down_price",
+]
 
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
 _PRIOR_PARTITION_SCAN = 10
 
 
-def _join_instruments(df: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
-    if instruments.is_empty():
+def _join_instruments(
+    df: pl.DataFrame,
+    instruments: pl.DataFrame,
+    *,
+    asset_type: str = "stock",
+    as_of: date | None = None,
+) -> pl.DataFrame:
+    if instruments is None or instruments.is_empty():
         return df
+
+    if asset_type == "futures":
+        fut_cols = [
+            "name", "exchange", "product_id", "contract_type",
+            "expire_date", "underlying_symbol", "multiplier", "limit_ratio",
+        ]
+        missing_cols = [c for c in fut_cols if c in instruments.columns and c not in df.columns]
+        out = df
+        if missing_cols:
+            out = out.join(
+                instruments.select(["symbol", *missing_cols]).unique(subset=["symbol"], keep="last"),
+                on="symbol",
+                how="left",
+                maintain_order="left",
+            )
+        if "name" in out.columns and "name" in instruments.columns:
+            missing_name = pl.col("name").is_null() | (pl.col("name").cast(pl.Utf8).str.strip_chars() == "")
+            if out.select(missing_name.any()).item():
+                out = (
+                    out.join(
+                        instruments.select("symbol", pl.col("name").alias("_instrument_name")).unique(
+                            subset=["symbol"], keep="last"
+                        ),
+                        on="symbol",
+                        how="left",
+                        maintain_order="left",
+                    )
+                    .with_columns(
+                        pl.when(missing_name)
+                        .then(pl.col("_instrument_name").cast(pl.Utf8).str.strip_chars().replace("", None))
+                        .otherwise(pl.col("name"))
+                        .alias("name")
+                    )
+                    .drop("_instrument_name")
+                )
+        if "expire_date" in out.columns and ("date" in out.columns or as_of is not None):
+            ct_col = (
+                pl.col("contract_type").cast(pl.Utf8).str.to_lowercase()
+                if "contract_type" in out.columns
+                else pl.lit("contract")
+            )
+            ref_date = (
+                pl.col("date").cast(pl.Date)
+                if "date" in out.columns
+                else pl.lit(as_of).cast(pl.Date)
+            )
+            out = out.with_columns(
+                pl.when((ct_col == "contract") & pl.col("expire_date").is_not_null())
+                .then((pl.col("expire_date").cast(pl.Date) - ref_date).dt.total_days().cast(pl.Int64))
+                .otherwise(pl.lit(None, dtype=pl.Int64))
+                .alias("days_to_expire")
+            )
+        return out
+
     if "name" not in df.columns:
         columns = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
         return df.join(instruments.select(columns), on="symbol", how="left")
@@ -124,7 +191,12 @@ class ScreenerService:
         # 优先使用 repo 最新日缓存
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
-            return _join_instruments(cache, self.repo.get_instruments_asset(self.asset_type))
+            return _join_instruments(
+                cache,
+                self.repo.get_instruments_asset(self.asset_type),
+                asset_type=self.asset_type,
+                as_of=target_date,
+            )
 
         # 尝试从 repo 级预计算历史缓存中提取目标日期 (仅 stock: 该缓存为股票专用)
         if self.asset_type == "stock":
@@ -219,7 +291,13 @@ class ScreenerService:
         days.sort(reverse=True)
         return days[:limit]
 
-    def _compute_enriched_full(self, df_target: pl.DataFrame, target_date: date) -> pl.DataFrame:
+    def _compute_enriched_full(
+        self,
+        df_target: pl.DataFrame,
+        target_date: date,
+        *,
+        rollover_adjust: str = "back_diff",
+    ) -> pl.DataFrame:
         """从 14 列基础数据即时计算完整 enriched (含全部指标和信号)。
 
         读取历史数据作为指标计算的 warmup, 计算完成后只返回目标日期的行。
@@ -235,8 +313,12 @@ class ScreenerService:
         start = target_date - timedelta(days=150)
         # turnover_rate 是 enriched 存储列, 必须随行透传: 否则即时计算后该列
         # 丢失, 自定义 SQL 用它做条件会 Binder Error 被吞成空结果 (#187)
-        read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+        read_cols = (
+            _FUTURES_READ_COLS
+            if self.asset_type == "futures"
+            else ["symbol", "date", "open", "high", "low", "close", "volume",
+                  "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+        )
 
         try:
             lf = (
@@ -247,7 +329,7 @@ class ScreenerService:
                 )
                 .sort(["symbol", "date"])
             )
-            available = [c for c in read_cols if c in lf.schema]
+            available = [c for c in read_cols if c in lf.collect_schema().names()]
             df_hist = lf.select(available).collect()
         except Exception as e:  # noqa: BLE001
             logger.warning("warmup history load failed: %s", e)
@@ -256,11 +338,27 @@ class ScreenerService:
         if df_hist.is_empty():
             df_hist = df_target
 
+        if self.asset_type == "futures" and not df_hist.is_empty():
+            from app.futures.strategy_contract import (
+                apply_futures_rollover_batch,
+                attach_futures_derived_metrics,
+            )
+
+            roll_df = self.repo.get_futures_rollover()
+            df_hist, _, _ = apply_futures_rollover_batch(
+                df_hist, roll_df, method=rollover_adjust
+            )
+
         # 计算指标
         df_full = compute_indicators(df_hist)
         df_full = compute_signals(df_full)
 
-        # 计算涨跌停信号 (需要 instruments; 涨停为股票专有, ETF 跳过)
+        if self.asset_type == "futures" and not df_full.is_empty():
+            from app.futures.strategy_contract import attach_futures_derived_metrics
+
+            df_full = attach_futures_derived_metrics(df_full)
+
+        # 计算涨跌停信号 (需要 instruments; 涨停为股票专有, ETF/期货跳过)
         instruments = self.repo.get_instruments_asset(self.asset_type)
         if self.asset_type == "stock" and instruments is not None and not instruments.is_empty():
             df_full = compute_limit_signals(
@@ -272,9 +370,40 @@ class ScreenerService:
         # 只保留目标日期
         df_result = df_full.filter(pl.col("date") == target_date)
 
-        return _join_instruments(df_result, instruments)
+        return _join_instruments(
+            df_result, instruments, asset_type=self.asset_type, as_of=target_date
+        )
 
-    def _load_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
+    def _load_enriched_history(
+        self,
+        target_date: date,
+        lookback_days: int,
+        *,
+        rollover_adjust: str = "back_diff",
+    ) -> pl.DataFrame:
+        df, _ = self._load_enriched_history_with_meta(
+            target_date, lookback_days, rollover_adjust=rollover_adjust
+        )
+        return df
+
+    def _load_enriched_history_futures(
+        self,
+        target_date: date,
+        lookback_days: int,
+        rollover_adjust: str = "back_diff",
+    ) -> tuple[pl.DataFrame, tuple[str, ...]]:
+        """供期货监控引擎与策略上下文调用：返回 (enriched_history, degraded_main_symbols)。"""
+        return self._load_enriched_history_with_meta(
+            target_date, lookback_days, rollover_adjust=rollover_adjust
+        )
+
+    def _load_enriched_history_with_meta(
+        self,
+        target_date: date,
+        lookback_days: int,
+        *,
+        rollover_adjust: str = "back_diff",
+    ) -> tuple[pl.DataFrame, tuple[str, ...]]:
         """读取目标日期之前的基础行情数据, 供历史窗口策略使用。
 
         优先从 repo 内存缓存获取 (启动时已预计算), 命中时 0ms。
@@ -295,17 +424,18 @@ class ScreenerService:
                 elapsed = (time.perf_counter() - t0) * 1000
                 logger.info("_load_enriched_history(%s, %d): repo cache hit, %.1fms, %d rows",
                             target_date, lookback_days, elapsed, len(cached))
-                return cached
+                return cached, ()
 
-        # 优先级 2: 进程级 history_cache (之前的 TTL 缓存)
-        cache_key = (self.asset_type, target_date, lookback_days)
+        # 优先级 2: 进程级 history_cache (之前的 TTL 缓存；期货缓存键包含 rollover_adjust)
+        roll_key = rollover_adjust if self.asset_type == "futures" else ""
+        cache_key = (self.asset_type, target_date, lookback_days, roll_key)
         now = time.monotonic()
         ttl_cached = _history_cache.get(cache_key)
         if ttl_cached is not None:
-            ts, cached_df = ttl_cached
+            ts, cached_df, cached_degraded = ttl_cached
             if now - ts < _HISTORY_CACHE_TTL:
                 logger.debug("history TTL cache hit: %s lookback=%d", target_date, lookback_days)
-                return cached_df
+                return cached_df, cached_degraded
             del _history_cache[cache_key]
 
         # 优先级 3: scan_parquet + compute_indicators (慢路径, ~5s)
@@ -322,8 +452,12 @@ class ScreenerService:
 
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         # 同 _compute_enriched_full: turnover_rate 存储列随行透传 (#187)
-        read_cols = ["symbol", "date", "open", "high", "low", "close", "volume",
-                     "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+        read_cols = (
+            _FUTURES_READ_COLS
+            if self.asset_type == "futures"
+            else ["symbol", "date", "open", "high", "low", "close", "volume",
+                  "amount", "raw_close", "raw_high", "raw_low", "turnover_rate"]
+        )
 
         try:
             lf = (
@@ -335,13 +469,30 @@ class ScreenerService:
             df_hist = lf.select(available).collect()
         except Exception as e:  # noqa: BLE001
             logger.warning("load_enriched_history failed: %s", e)
-            return pl.DataFrame()
+            return pl.DataFrame(), ()
 
         if df_hist.is_empty():
-            return pl.DataFrame()
+            return pl.DataFrame(), ()
+
+        degraded_syms: tuple[str, ...] = ()
+        if self.asset_type == "futures":
+            from app.futures.strategy_contract import (
+                apply_futures_rollover_batch,
+                attach_futures_derived_metrics,
+            )
+
+            roll_df = self.repo.get_futures_rollover()
+            df_hist, _, degraded_syms = apply_futures_rollover_batch(
+                df_hist, roll_df, method=rollover_adjust
+            )
 
         df_full = compute_indicators(df_hist)
         df_full = compute_signals(df_full)
+
+        if self.asset_type == "futures":
+            from app.futures.strategy_contract import attach_futures_derived_metrics
+
+            df_full = attach_futures_derived_metrics(df_full)
 
         instruments = self.repo.get_instruments_asset(self.asset_type)
         if self.asset_type == "stock" and instruments is not None and not instruments.is_empty():
@@ -352,8 +503,12 @@ class ScreenerService:
             )
 
         if instruments is not None and not instruments.is_empty():
-            inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
-            if "name" not in df_full.columns:
+            if self.asset_type == "futures":
+                df_full = _join_instruments(
+                    df_full, instruments, asset_type="futures", as_of=target_date
+                )
+            elif "name" not in df_full.columns:
+                inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
                 df_full = df_full.join(instruments.select(inst_cols), on="symbol", how="left")
 
         # 裁剪掉 warmup 部分, 只保留 lookback 范围 (减少 group_by 开销)。
@@ -373,18 +528,18 @@ class ScreenerService:
         logger.info("_load_enriched_history(%s, %d): computed in %.1fms, %d rows",
                     target_date, lookback_days, elapsed, len(df_full))
 
-        _history_cache[cache_key] = (now, df_full)
+        _history_cache[cache_key] = (now, df_full, degraded_syms)
         # TTL 先清一轮; 仍超上限时按最旧无条件淘汰 — 否则两分钟内出现 >10 个
-        # 不同 (asset_type, date, lookback) 键时全部新鲜、零逐出, 数 GB 宽帧驻留
+        # 不同 (asset_type, date, lookback, roll) 键时全部新鲜、零逐出, 数 GB 宽帧驻留
         if len(_history_cache) > 10:
-            expired = [k for k, (ts, _) in _history_cache.items() if now - ts > _HISTORY_CACHE_TTL]
+            expired = [k for k, (ts, _, _) in _history_cache.items() if now - ts > _HISTORY_CACHE_TTL]
             for k in expired:
                 del _history_cache[k]
             while len(_history_cache) > 10:
                 oldest = min(_history_cache, key=lambda k: _history_cache[k][0])
                 del _history_cache[oldest]
 
-        return df_full
+        return df_full, degraded_syms
 
     def run(
         self,
@@ -472,9 +627,9 @@ class ScreenerService:
         from app.strategy.engine import StrategyDataContext
 
         self._assert_integrity(as_of)
-        if current is None:
-            current = self._load_enriched_for_date(as_of)
         if timeframe == "1m":
+            if current is None:
+                current = self._load_enriched_for_date(as_of)
             # 分钟策略数据源是本地当日分钟K分区 (单分区文件直读), 与日线
             # enriched 历史窗口无关, 不走 required_history_bars 日线路径。
             history = self._load_minute_history(as_of, current)
@@ -495,14 +650,41 @@ class ScreenerService:
                 market=None,
                 cache_key=cache_key,
             )
+
         history_bars = engine.required_history_bars(
             strategy_ids,
             params_map=params_map,
             overrides_map=overrides_map,
         )
+        rollover_adjust_applied: str | None = None
+        degraded_syms: tuple[str, ...] = ()
         history = None
-        if history_bars > 1:
-            history = self._load_enriched_history(as_of, history_bars)
+
+        if self.asset_type == "futures":
+            rollover_adjust = "back_diff"
+            if strategy_ids:
+                first_sid = strategy_ids[0]
+                ov_roll = (overrides_map or {}).get(first_sid, {}).get("rollover_adjust")
+                if isinstance(ov_roll, str) and ov_roll:
+                    rollover_adjust = ov_roll
+                elif engine is not None and engine.has(first_sid):
+                    rollover_adjust = getattr(engine.get(first_sid), "rollover_adjust", "back_diff") or "back_diff"
+            rollover_adjust_applied = rollover_adjust
+            history, degraded_syms = self._load_enriched_history_with_meta(
+                as_of,
+                max(history_bars, 2),
+                rollover_adjust=rollover_adjust,
+            )
+            if current is None:
+                if not history.is_empty() and "date" in history.columns:
+                    current = history.filter(pl.col("date") == as_of)
+                if current is None or current.is_empty():
+                    current = self._load_enriched_for_date(as_of)
+        else:
+            if current is None:
+                current = self._load_enriched_for_date(as_of)
+            if history_bars > 1:
+                history = self._load_enriched_history(as_of, history_bars)
         # enriched 换代号: 供 engine.build_shared_matrix 的矩阵缓存做失效指纹
         # (取不到时 None → 缓存 fail-closed 不启用)
         try:
@@ -518,6 +700,8 @@ class ScreenerService:
             market=market,
             cache_key=cache_key,
             data_generation=data_generation,
+            rollover_adjust_applied=rollover_adjust_applied,
+            rollover_adjust_degraded_symbols=degraded_syms,
         )
 
     def _load_minute_history(self, as_of: date, current: pl.DataFrame | None) -> pl.DataFrame:

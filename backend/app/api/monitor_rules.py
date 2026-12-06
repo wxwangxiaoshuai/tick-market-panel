@@ -126,6 +126,10 @@ class RuleModel(BaseModel):
     threshold_amount: float = 1e6    # metric=amount 时: 单轮增量 >= 此值(元)时报警
     # 基础过滤 (与策略 basic_filter 语义对齐): 值为 null 表示不过滤
     basic_filter: dict = {}
+    # futures_lifecycle 专属 (期货临近到期与主力换月提醒)
+    notify_expire: bool = True
+    notify_rollover: bool = True
+    expire_lead_days: int = 10
 
 
 # ── 字段选项 ─────────────────────────────────────────────
@@ -187,12 +191,20 @@ def get_options(request: Request):
             {"key": "sector", "label": "板块监控"},
             {"key": "volume_delta", "label": "轮询放量"},
             {"key": "date", "label": "日期提醒"},
+            {"key": "futures_lifecycle", "label": "到期与换月提醒"},
         ],
         "scopes": [
             {"key": "symbols", "label": "指定标的"},
             {"key": "watchlist_group", "label": "自选分组"},
+            {"key": "all_main", "label": "全部主力合约"},
             {"key": "all", "label": "全市场"},
             {"key": "sector", "label": "板块"},
+        ],
+        "futures_notify_events": [
+            {"key": "entry_long", "label": "开多信号"},
+            {"key": "exit_long", "label": "平多信号"},
+            {"key": "entry_short", "label": "开空信号"},
+            {"key": "exit_short", "label": "平空信号"},
         ],
         "logics": [
             {"key": "and", "label": "全部满足 (AND)"},
@@ -265,7 +277,10 @@ def list_rules(request: Request):
         try:
             existing_ids = {g["id"] for g in watchlist_service.list_groups()}
             for rule in group_rules:
-                if rule.get("group_id") not in existing_ids:
+                gid = rule.get("group_id")
+                if rule.get("asset_type") == "futures" and not gid:
+                    continue
+                if gid not in existing_ids:
                     rule["runtime_warning"] = "绑定的自选分组已删除, 规则已暂停监控, 编辑可重新选择"
         except Exception:  # noqa: BLE001
             pass
@@ -320,15 +335,17 @@ def save_rule(req: RuleModel, request: Request):
         raise HTTPException(status_code=400, detail=str(e)) from e
     if rule.get("scope") == "watchlist_group":
         # 绑定的分组必须存在 (strategy 层校验形状, 存在性在本层校验)
-        from app.services import watchlist as watchlist_service
-
+        # 期货自选允许 group_id 为空 (默认匹配全部期货自选合约)
         group_id = str(rule.get("group_id") or "")
-        try:
-            group_ids = {g["id"] for g in watchlist_service.list_groups()}
-        except Exception as e:  # noqa: BLE001
-            raise HTTPException(status_code=503, detail=f"自选分组读取失败: {e}") from e
-        if group_id not in group_ids:
-            raise HTTPException(status_code=400, detail="自选分组不存在或已被删除, 请重新选择")
+        if not (rule.get("asset_type") == "futures" and not group_id):
+            from app.services import watchlist as watchlist_service
+
+            try:
+                group_ids = {g["id"] for g in watchlist_service.list_groups()}
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(status_code=503, detail=f"自选分组读取失败: {e}") from e
+            if group_id not in group_ids:
+                raise HTTPException(status_code=400, detail="自选分组不存在或已被删除, 请重新选择")
     if rule.get("type") == "sector":
         sector_service = getattr(request.app.state, "sector_monitor_service", None)
         if sector_service is None:

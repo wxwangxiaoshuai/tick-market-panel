@@ -23,6 +23,14 @@ import numpy as np
 import polars as pl
 
 from app.config import settings
+from app.futures.strategy_contract import (
+    DEFAULT_FUTURES_BASIC_FILTER,
+    FOUR_WAY_SIGNAL_COLS,
+    VALID_ROLLOVER_ADJUST,
+    build_futures_basic_filter_expr,
+    derive_four_way_from_target_position,
+    normalize_futures_signals,
+)
 from app.strategy.scoring import (
     SCORING_DIRECTION_LOW,
     effective_scoring,
@@ -166,6 +174,9 @@ class StrategyDataContext:
     # enriched 数据换代号 (repo.get_matrix_data_generation, 详见 enriched_generation):
     # 装配方填入, 消费方用作共享矩阵缓存的失效指纹 — 数据重建换代号变, 缓存自动失效。
     data_generation: str | None = None
+    # 期货主连换月复权元数据（仅 asset_type == "futures" 时填入）
+    rollover_adjust_applied: str | None = None
+    rollover_adjust_degraded_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -218,6 +229,12 @@ class StrategyDef:
     # 模块 TAKE_PROFIT 常量（正收益比例, 如 0.10 = +10% 止盈）; 与 STOP_LOSS 对称,
     # 供回测/实盘风控读取（此前遗漏, 模块常量不生效）
     take_profit: float | None = None
+    # 期货多空四向信号与主连复权口径（均带默认值，存量股票策略零感知）
+    entry_long_signals: list[str] = field(default_factory=list)
+    exit_long_signals: list[str] = field(default_factory=list)
+    entry_short_signals: list[str] = field(default_factory=list)
+    exit_short_signals: list[str] = field(default_factory=list)
+    rollover_adjust: str = "back_diff"
 
 
 @dataclass
@@ -231,6 +248,13 @@ class StrategyResult:
     scores: dict[str, float] = field(default_factory=dict)
     entry_signal_hits: list[dict] = field(default_factory=list)
     exit_signal_hits: list[dict] = field(default_factory=list)
+    entry_long_hits: list[dict] = field(default_factory=list)
+    exit_long_hits: list[dict] = field(default_factory=list)
+    entry_short_hits: list[dict] = field(default_factory=list)
+    exit_short_hits: list[dict] = field(default_factory=list)
+    rollover_adjust_applied: str | None = None
+    rollover_adjust_degraded: bool = False
+    rollover_adjust_degraded_symbols: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -525,8 +549,9 @@ class StrategyEngine:
         # 导致整个 /api/strategies 列表 500. 降级为空 list 而非崩溃, 策略仍可见可用.
         meta["params"] = _normalize_param_defs(meta.get("params"))
 
-        # 合并默认基础过滤
-        bf = {**DEFAULT_BASIC_FILTER}
+        # 合并默认基础过滤（纯期货策略使用期货专属默认过滤，隔离 A 股字段）
+        is_futures_only = meta.get("asset_types") == ["futures"]
+        bf = {**(DEFAULT_FUTURES_BASIC_FILTER if is_futures_only else DEFAULT_BASIC_FILTER)}
         strat_bf = getattr(mod, "BASIC_FILTER", None)
         if strat_bf:
             bf.update(strat_bf)
@@ -534,6 +559,15 @@ class StrategyEngine:
         meta_bf = meta.get("basic_filter")
         if meta_bf:
             bf.update(meta_bf)
+
+        raw_rollover = str(
+            getattr(mod, "ROLLOVER_ADJUST", meta.get("rollover_adjust", "back_diff")) or "back_diff"
+        )
+        if raw_rollover not in VALID_ROLLOVER_ADJUST:
+            raise ValueError(
+                f"unsupported rollover_adjust {raw_rollover!r}; "
+                f"expected one of {sorted(VALID_ROLLOVER_ADJUST)}"
+            )
 
         filter_fn = getattr(mod, "filter", None)
         filter_history_fn = getattr(mod, "filter_history", None)
@@ -649,6 +683,11 @@ class StrategyEngine:
             filter_minute_history_fn=filter_minute_history_fn,
             minute_daily_bars=minute_daily_bars,
             scoring_columns=scoring_columns,
+            entry_long_signals=list(getattr(mod, "ENTRY_LONG_SIGNALS", meta.get("entry_long_signals", [])) or []),
+            exit_long_signals=list(getattr(mod, "EXIT_LONG_SIGNALS", meta.get("exit_long_signals", [])) or []),
+            entry_short_signals=list(getattr(mod, "ENTRY_SHORT_SIGNALS", meta.get("entry_short_signals", [])) or []),
+            exit_short_signals=list(getattr(mod, "EXIT_SHORT_SIGNALS", meta.get("exit_short_signals", [])) or []),
+            rollover_adjust=raw_rollover,
         )
 
     def reload(self) -> None:
@@ -1008,6 +1047,18 @@ class StrategyEngine:
                 started_at=t0,
             )
 
+        if context.asset_type == "futures" and s.execution_backend != "minute_filter":
+            return self._run_futures_strategy(
+                strategy_id,
+                s,
+                context,
+                pool=pool,
+                params=params,
+                overrides=overrides,
+                overlay_conditions=overlay_conditions,
+                started_at=t0,
+            )
+
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
         scoring_directions = effective_scoring_directions(overrides)
         current, history = self._materialize_scoring_frames(
@@ -1216,6 +1267,233 @@ class StrategyEngine:
             scores=scores,
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
+        )
+
+    def _run_futures_strategy(
+        self,
+        strategy_id: str,
+        s: StrategyDef,
+        context: StrategyDataContext,
+        *,
+        pool: list[str] | None,
+        params: dict,
+        overrides: dict,
+        overlay_conditions: list[dict] | None,
+        started_at: float,
+    ) -> StrategyResult:
+        """期货多空策略精确执行顺序（BR-01, BR-02, BR-03, P0-1）。"""
+        as_of = context.as_of
+        degraded_list = list(context.rollover_adjust_degraded_symbols)
+        degraded_flag = bool(degraded_list)
+
+        def _empty_result(
+            exit_long: list[dict] | None = None,
+            exit_short: list[dict] | None = None,
+        ) -> StrategyResult:
+            xl = exit_long or []
+            xs = exit_short or []
+            return StrategyResult(
+                as_of=as_of,
+                strategy_id=strategy_id,
+                elapsed_ms=(time.perf_counter() - started_at) * 1000,
+                exit_signal_hits=xl,
+                exit_long_hits=xl,
+                exit_short_hits=xs,
+                rollover_adjust_applied=context.rollover_adjust_applied,
+                rollover_adjust_degraded=degraded_flag,
+                rollover_adjust_degraded_symbols=degraded_list,
+            )
+
+        scoring = effective_scoring(s.meta.get("scoring"), overrides)
+        scoring_directions = effective_scoring_directions(overrides)
+        current, history = self._materialize_scoring_frames(
+            context.current,
+            context.history,
+            scoring,
+        )
+
+        entry_long_signals = self._effective_signals(
+            overrides, "entry_long_signals", s.entry_long_signals
+        )
+        exit_long_signals = self._effective_signals(
+            overrides, "exit_long_signals", s.exit_long_signals
+        )
+        entry_short_signals = self._effective_signals(
+            overrides, "entry_short_signals", s.entry_short_signals
+        )
+        exit_short_signals = self._effective_signals(
+            overrides, "exit_short_signals", s.exit_short_signals
+        )
+        legacy_entry_signals = self._effective_signals(
+            overrides, "entry_signals", s.entry_signals
+        )
+        legacy_exit_signals = self._effective_signals(
+            overrides, "exit_signals", s.exit_signals
+        )
+
+        # 1) filter_history 策略：在完整多日窗口求值 → 先派生 target_position 跃迁 → 再切片至 as_of
+        if s.filter_history_fn:
+            if history is None:
+                raise ValueError(f"strategy {strategy_id} requires history data")
+            if history.is_empty():
+                return _empty_result()
+            df = s.filter_history_fn(history, params)
+            if (
+                not any(c in df.columns for c in FOUR_WAY_SIGNAL_COLS)
+                and "target_position" in df.columns
+            ):
+                df = derive_four_way_from_target_position(df)
+            if "date" in df.columns:
+                df = df.filter(pl.col("date") == as_of)
+        else:
+            if current is None:
+                raise ValueError(f"strategy {strategy_id} requires current data")
+            df = current
+
+        if df.is_empty():
+            return _empty_result()
+
+        # 2) 全量当日帧四向归一化：先提取平仓信号（防止已持仓合约平多/平空被开仓流动性过滤误杀）
+        pool_df = df.filter(pl.col("symbol").is_in(pool)) if pool else df
+        df_all_today, pre_hits = normalize_futures_signals(
+            pool_df,
+            strategy_id=strategy_id,
+            entry_long_signals=entry_long_signals,
+            exit_long_signals=exit_long_signals,
+            entry_short_signals=entry_short_signals,
+            exit_short_signals=exit_short_signals,
+            legacy_entry_signals=legacy_entry_signals,
+            legacy_exit_signals=legacy_exit_signals,
+        )
+        exit_long_hits = pre_hits["exit_long"]
+        exit_short_hits = pre_hits["exit_short"]
+
+        # 3) 期货基础过滤（仅消费期货键，忽略 A 股过滤键）
+        bf = dict(s.basic_filter) if s.basic_filter else {}
+        if overrides.get("basic_filter"):
+            bf.update(overrides["basic_filter"])
+        if bf and bf.get("enabled", True):
+            df = self._apply_basic_filter(df_all_today, bf, asset_type="futures", as_of=as_of)
+        else:
+            df = df_all_today
+
+        # 4) 单日 polars_expr 策略过滤或四向命中行筛选
+        if s.filter_fn:
+            df = df.filter(s.filter_fn(df, params))
+            df, post_hits = normalize_futures_signals(
+                df,
+                strategy_id=strategy_id,
+                entry_long_signals=entry_long_signals,
+                exit_long_signals=exit_long_signals,
+                entry_short_signals=entry_short_signals,
+                exit_short_signals=exit_short_signals,
+                legacy_entry_signals=legacy_entry_signals,
+                legacy_exit_signals=legacy_exit_signals,
+            )
+            # 若为纯筛选型 polars_expr 策略（无显式四向列/信号），命中行默认视为 entry_long
+            if (
+                not df.is_empty()
+                and df.filter(pl.col("signal_direction").is_not_null()).is_empty()
+                and not entry_long_signals
+                and not entry_short_signals
+                and not legacy_entry_signals
+            ):
+                df = df.with_columns(
+                    pl.lit(True).alias("signal_entry_long"),
+                    pl.lit("entry_long").alias("signal_direction"),
+                    pl.lit(["entry_long"]).alias("signal_directions"),
+                )
+                post_hits["entry_long"] = [
+                    {"symbol": str(sym), "signals": []}
+                    for sym in df["symbol"].cast(pl.Utf8).unique().to_list()
+                ]
+        else:
+            df = df.filter(pl.col("signal_direction").is_not_null())
+            _, post_hits = normalize_futures_signals(
+                df,
+                strategy_id=strategy_id,
+                entry_long_signals=entry_long_signals,
+                exit_long_signals=exit_long_signals,
+                entry_short_signals=entry_short_signals,
+                exit_short_signals=exit_short_signals,
+                legacy_entry_signals=legacy_entry_signals,
+                legacy_exit_signals=legacy_exit_signals,
+            )
+
+        # 可选叠加条件
+        if overlay_conditions and not df.is_empty():
+            from app.strategy import custom_signals
+
+            try:
+                overlay_expr = custom_signals.build_overlay_expr(overlay_conditions)
+            except ValueError as e:
+                raise ValueError(f"叠加条件编译失败: {e}") from e
+            if overlay_expr is not None:
+                overlay_days = custom_signals.overlay_max_days(overlay_conditions)
+                if overlay_days > 0:
+                    if history is None or history.is_empty():
+                        raise ValueError("叠加条件含「前 N 日」偏移, 需要历史数据窗口; 当前调用未提供 history")
+                    src = custom_signals.materialize_factor_columns(history, {"__overlay__": overlay_expr})
+                    missing = custom_signals.overlay_missing_columns(overlay_conditions, src.columns)
+                    if missing:
+                        raise ValueError("叠加条件引用的列不存在: " + ", ".join(missing))
+                    masked = src.with_columns(overlay_expr.fill_null(False).alias("__overlay__"))
+                    allowed = (
+                        masked.filter(pl.col("date") == as_of)
+                        .filter(pl.col("__overlay__"))["symbol"]
+                        .cast(pl.Utf8)
+                        .unique()
+                        .to_list()
+                    )
+                    df = df.filter(pl.col("symbol").cast(pl.Utf8).is_in(allowed))
+                else:
+                    src = custom_signals.materialize_factor_columns(df, {"__overlay__": overlay_expr})
+                    missing = custom_signals.overlay_missing_columns(overlay_conditions, src.columns)
+                    if missing:
+                        raise ValueError("叠加条件引用的列不存在: " + ", ".join(missing))
+                    df = src.filter(overlay_expr.fill_null(False))
+                _, post_hits = normalize_futures_signals(df, strategy_id=strategy_id)
+
+        entry_long_hits = post_hits["entry_long"]
+        entry_short_hits = post_hits["entry_short"]
+
+        # 5) 通用评分、排序、截断与结果封装
+        df = self._apply_scoring(df, scoring, scoring_directions)
+        limit = self._result_limit(s, overrides)
+        order_desc = s.meta.get("descending", True)
+        if "score" in df.columns:
+            df = df.sort("score", descending=order_desc, nulls_last=True)
+        elif s.meta.get("order_by") and s.meta["order_by"] != "score":
+            ob = s.meta["order_by"]
+            if ob in df.columns:
+                df = df.sort(ob, descending=order_desc, nulls_last=True)
+        if limit is not None:
+            df = df.head(limit)
+
+        rows = _sanitize(df.to_dicts())
+        elapsed = (time.perf_counter() - started_at) * 1000
+
+        scores: dict[str, float] = {}
+        if "score" in df.columns:
+            for r in df.iter_rows(named=True):
+                scores[r["symbol"]] = float(r.get("score") or 0)
+
+        return StrategyResult(
+            as_of=as_of,
+            strategy_id=strategy_id,
+            rows=rows,
+            total=len(rows),
+            elapsed_ms=elapsed,
+            scores=scores,
+            entry_signal_hits=entry_long_hits,
+            exit_signal_hits=exit_long_hits,
+            entry_long_hits=entry_long_hits,
+            exit_long_hits=exit_long_hits,
+            entry_short_hits=entry_short_hits,
+            exit_short_hits=exit_short_hits,
+            rollover_adjust_applied=context.rollover_adjust_applied,
+            rollover_adjust_degraded=degraded_flag,
+            rollover_adjust_degraded_symbols=degraded_list,
         )
 
     @staticmethod
@@ -1864,9 +2142,18 @@ class StrategyEngine:
         return None
 
     @staticmethod
-    def _apply_basic_filter(df: pl.DataFrame, bf: dict) -> pl.DataFrame:
+    def _apply_basic_filter(
+        df: pl.DataFrame,
+        bf: dict,
+        *,
+        asset_type: str = "stock",
+        as_of: date | None = None,
+    ) -> pl.DataFrame:
         """Stage 1: 基础参数过滤"""
-        expr = StrategyEngine._basic_filter_expr(df, bf)
+        if asset_type == "futures":
+            expr = build_futures_basic_filter_expr(df, bf, as_of=as_of)
+        else:
+            expr = StrategyEngine._basic_filter_expr(df, bf)
         if expr is not None:
             return df.filter(expr)
         return df

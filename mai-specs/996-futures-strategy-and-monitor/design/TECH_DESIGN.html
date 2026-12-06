@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN" data-generated-by="my-render-design-html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>期货多空策略引擎与盘中监控告警 — 技术方案</title>
+  <link rel="stylesheet" href="../../_design/review-base.css">
+  <link rel="stylesheet" href="../../_design/project-theme.css">
+  <script defer src="../../_design/review-runtime.js"></script>
+</head>
+<body data-layout="sidebar">
+  <header class="doc-topbar">
+    <div class="brand-id">
+      <img src="../../../frontend/public/favicon.svg" alt="Tick Stock Panel" width="22" height="22">
+      <span>Tick Stock Panel · 技术方案审阅</span>
+    </div>
+    <div class="topbar-right">
+      <nav class="doc-nav" data-toc aria-label="章节导航">
+        <a href="#arch">整体架构</a>
+        <a href="#decisions">关键决策</a>
+        <a href="#data">数据结构</a>
+        <a href="#flow">核心流程</a>
+        <a href="#modules">模块与代码</a>
+        <a href="#risks">风险与兼容</a>
+        <a href="#summary">方案小结</a>
+      </nav>
+    </div>
+  </header>
+  <div class="doc-shell">
+    <main id="main-content">
+      <section class="hero" aria-labelledby="doc-title">
+        <div>
+          <h1 id="doc-title">期货多空策略引擎与盘中监控告警</h1>
+          <p class="hero-lead">以「高内聚期货领域模块 + 核心热点最小接线」扩展策略引擎与实时监控规则引擎：支持四向多空信号与主连换月复权降级，打通夜盘/日盘多空策略监控、昨结涨跌停/持仓量异动与合约到期/换月提醒，严格保证 A 股存量零回归。</p>
+        </div>
+        <figure class="hero-graphic">
+          <div class="svg-stage">
+            <svg viewBox="0 0 560 220" width="100%" role="img" aria-label="期货策略与夜盘监控双闭环架构示意">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--doc-brand)"/>
+                </marker>
+              </defs>
+              <rect x="12" y="16" width="160" height="80" rx="10" fill="none" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="92" y="42" text-anchor="middle" fill="var(--doc-brand)" font-size="12" font-weight="700">期货策略契约域</text>
+              <text x="92" y="62" text-anchor="middle" fill="var(--doc-text)" font-size="11">四向多空 / 跃迁归一化</text>
+              <text x="92" y="80" text-anchor="middle" fill="var(--doc-text)" font-size="11">主连复权降级 / 期货过滤</text>
+
+              <rect x="200" y="16" width="160" height="80" rx="10" fill="none" stroke="var(--doc-text)" stroke-opacity="0.45" stroke-width="1.4"/>
+              <text x="280" y="42" text-anchor="middle" fill="var(--doc-text)" font-size="12" font-weight="700">StrategyEngine</text>
+              <text x="280" y="62" text-anchor="middle" fill="var(--doc-text)" font-size="11">ScreenerService 装配</text>
+              <text x="280" y="80" text-anchor="middle" fill="var(--doc-text)" font-size="11">筛选页 策略|行情 双视图</text>
+
+              <rect x="388" y="16" width="160" height="80" rx="10" fill="none" stroke="var(--doc-text)" stroke-opacity="0.45" stroke-width="1.4"/>
+              <text x="468" y="42" text-anchor="middle" fill="var(--doc-text)" font-size="12" font-weight="700">策略筛选与设置</text>
+              <text x="468" y="62" text-anchor="middle" fill="var(--doc-text)" font-size="11">开多/开空/平多/平空</text>
+              <text x="468" y="80" text-anchor="middle" fill="var(--doc-text)" font-size="11">降级提示 + 复权配置</text>
+
+              <rect x="12" y="124" width="160" height="80" rx="10" fill="none" stroke="var(--doc-text)" stroke-opacity="0.45" stroke-width="1.4"/>
+              <text x="92" y="150" text-anchor="middle" fill="var(--doc-text)" font-size="12" font-weight="700">FuturesQuoteWorker</text>
+              <text x="92" y="170" text-anchor="middle" fill="var(--doc-text)" font-size="11">夜盘/日盘增量快照</text>
+              <text x="92" y="188" text-anchor="middle" fill="var(--doc-text)" font-size="11">无规则 &lt;1ms 短路</text>
+
+              <rect x="200" y="124" width="160" height="80" rx="10" fill="none" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="280" y="150" text-anchor="middle" fill="var(--doc-brand)" font-size="12" font-weight="700">MonitorRuleEngine</text>
+              <text x="280" y="170" text-anchor="middle" fill="var(--doc-text)" font-size="11">策略/异动/到期换月</text>
+              <text x="280" y="188" text-anchor="middle" fill="var(--doc-text)" font-size="11">trading_date 重启恢复</text>
+
+              <rect x="388" y="124" width="160" height="80" rx="10" fill="none" stroke="var(--doc-text)" stroke-opacity="0.45" stroke-width="1.4"/>
+              <text x="468" y="150" text-anchor="middle" fill="var(--doc-text)" font-size="12" font-weight="700">AlertStore &amp; 异步推送</text>
+              <text x="468" y="170" text-anchor="middle" fill="var(--doc-text)" font-size="11">SSE / 飞书 / 企微 / 系统</text>
+              <text x="468" y="188" text-anchor="middle" fill="var(--doc-text)" font-size="11">纯中文无枚举泄露</text>
+
+              <line x1="172" y1="56" x2="198" y2="56" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="360" y1="56" x2="386" y2="56" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="172" y1="164" x2="198" y2="164" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="360" y1="164" x2="386" y2="164" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="280" y1="124" x2="280" y2="98" stroke="var(--doc-brand)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr)"/>
+            </svg>
+          </div>
+          <figcaption>期货策略执行与盘中/夜盘监控告警双闭环总览</figcaption>
+        </figure>
+      </section>
+
+      <div class="sections-flow">
+        <section id="arch">
+          <h2><span data-icon="architecture" aria-hidden="true"></span>设计原则与整体架构</h2>
+          <ul>
+            <li><strong>高内聚独立域 + 核心最小接线</strong>：期货四向信号归一化、<code>target_position</code> 跃迁、期货基础过滤与主连批量换月复权统一收口在 <code>backend/app/futures/strategy_contract.py</code>；核心热点 <code>engine.py</code> / <code>screener.py</code> / <code>monitor.py</code> / <code>quote_service.py</code> 仅做薄分流接线。</li>
+            <li><strong>最大化复用</strong>：复用 F1 代码/夜盘交易日/换月复权、F3 期货增量快照与 <code>FuturesQuotesPanel</code>、既有 <code>AlertStore</code>、异步 Webhook/系统通知线程池及 <code>/api/instruments/search?asset_types=futures</code>。</li>
+            <li><strong>金融口径与零回归红线</strong>：零品种硬编码；涨跌幅与涨跌停按 <code>pre_settlement</code> 基准（缺昨结降级昨收并显式标注）；成交量/持仓量按手计量；A 股/ETF/指数存量策略与监控 100% 兼容。</li>
+          </ul>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>期货策略筛选与实时监控模块依赖关系</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>flowchart TB
+    accTitle: 期货策略与监控整体架构
+    subgraph Domain["高内聚期货域（新增）"]
+        FSC["futures/strategy_contract.py\n四向信号归一化 / target_position 跃迁\n期货基础过滤 / 主连批量换月复权"]
+        FSEED["strategy/seeds_futures/\nfutures_dual_ma_trend.py"]
+    end
+    subgraph StrategyChain["策略执行与筛选链路"]
+        SS["ScreenerService\n期货历史加载 + 主连复权 + 维表关联"]
+        SE["StrategyEngine\n默认过滤分流 + 四向信号收集"]
+        SAPI["api/strategy.py &amp; api/screener.py\n配置保存清缓存 + 降级元数据透传"]
+    end
+    subgraph MonitorChain["夜盘/日盘监控告警链路"]
+        FQW["FuturesQuoteWorker\non_snapshot 回调"]
+        QS["QuoteService\n无规则短路 + 异步 Webhook/系统通知"]
+        MRE["MonitorRuleEngine\n多空策略 / 持仓异动 / futures_lifecycle\ntrading_date 去重 + AlertStore 重启恢复"]
+        AS["AlertStore (alerts.jsonl + SSE)"]
+    end
+    subgraph UI["前端视图"]
+        SCR["Screener.tsx + FuturesStrategyTable.tsx"]
+        SSD["StrategySettingsDialog.tsx"]
+        MON["RuleEditor.tsx + custom/monitor/Page.tsx"]
+    end
+    SS --&gt; FSC
+    SE --&gt; FSC
+    FSEED -.-&gt; SE
+    SS --&gt; SE --&gt; SAPI --&gt; SCR
+    SAPI --&gt; SSD
+    FQW --&gt; QS --&gt; MRE --&gt; AS
+    MRE --&gt; SE
+    QS --&gt; AS
+    AS -.-&gt;|SSE| MON</pre></details>
+          </figure>
+        </section>
+
+        <section id="decisions">
+          <h2><span data-icon="module" aria-hidden="true"></span>关键决策与取舍</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>决策项</th><th>推荐方案与理由</th><th>代价与备选</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>期货策略域独立模块</td>
+                  <td>新增 <code>futures/strategy_contract.py</code> 收口四向归一化、期货过滤与主连批量复权</td>
+                  <td>新增 1 个领域模块；避免在 2000 行的 <code>engine.py</code> 中堆砌 <code>if futures:</code> 分支</td>
+                </tr>
+                <tr>
+                  <td>主连复权前置到指标前</td>
+                  <td>在 <code>ScreenerService</code> 调用 <code>compute_indicators</code> 前完成 888 主连复权，并将 <code>rollover_adjust</code> 写入历史缓存键</td>
+                  <td>不同复权口径各缓存一份期货历史（合约仅数百个，内存开销极低）；避免均线/MACD 受换月跳空污染</td>
+                </tr>
+                <tr>
+                  <td>接入 <code>FuturesQuoteWorker</code> 回调</td>
+                  <td>新增 <code>on_snapshot(enriched_df, trading_date, degraded_syms)</code>，由 <code>QuoteService</code> 调度评估并复用既有异步线程池</td>
+                  <td>需在无锁段执行并隔离异常；避免另起定时线程导致快照错位</td>
+                </tr>
+                <tr>
+                  <td>重启去重直读 <code>AlertStore</code></td>
+                  <td>期货告警写入 <code>asset_type</code> + <code>trading_date</code>，启动时扫描近 2 天 <code>alerts.jsonl</code> 恢复当日去重键</td>
+                  <td>零新增状态文件，避免双写不一致风险</td>
+                </tr>
+                <tr>
+                  <td>期货种子策略独立目录</td>
+                  <td>新增 <code>seeds_futures/</code> + <code>.futures_seeded_v1</code> 一次性种入，与股票 <code>.seeded_v1</code> 解耦</td>
+                  <td>新装环境与升级环境均可开箱体验期货多空策略，删除后不复活</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="data">
+          <h2><span data-icon="database" aria-hidden="true"></span>数据结构与契约扩展</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>模型 / 载体</th><th>新增或变更字段</th><th>语义与兼容约束</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>DEFAULT_FUTURES_BASIC_FILTER</code></td>
+                  <td><code>exchanges</code>, <code>contract_types</code>, <code>volume_min/max</code>, <code>open_interest_min/max</code>, <code>min_days_to_expire</code></td>
+                  <td>期货策略默认过滤；<code>min_days_to_expire</code> 仅对 <code>contract</code> 生效，<code>888/999</code> 放行；完全忽略 A 股过滤键</td>
+                </tr>
+                <tr>
+                  <td><code>StrategyDef</code> / <code>StrategyResult</code></td>
+                  <td><code>rollover_adjust</code>（默认 <code>back_diff</code>）、四向信号列表与命中集、<code>rollover_adjust_degraded</code>、<code>rollover_adjust_degraded_symbols</code></td>
+                  <td>全部带默认值向后兼容；结果行附带 <code>signal_direction</code>、<code>signal_directions</code>、<code>target_position</code>、<code>days_to_expire</code></td>
+                </tr>
+                <tr>
+                  <td><code>MonitorRule</code> / <code>ALLOWED_FIELDS</code></td>
+                  <td>新增类型 <code>futures_lifecycle</code>、作用域 <code>all_main</code>、四向 <code>notify_events</code>、<code>notify_expire</code>、<code>notify_rollover</code>、<code>expire_lead_days</code>（1–60）；字段白名单新增 <code>open_interest</code>、<code>oi_change</code>、<code>oi_change_pct</code>、<code>pre_settlement</code>、<code>settlement_price</code></td>
+                  <td>存量规则缺省为 <code>stock</code> 零迁移；期货 <code>watchlist_group</code> 允许 <code>group_id</code> 为空表示全部期货自选</td>
+                </tr>
+                <tr>
+                  <td><code>AlertEvent</code>（<code>alerts.jsonl</code> / SSE）</td>
+                  <td><code>asset_type: "futures"</code>、<code>trading_date: "YYYY-MM-DD"</code>、<code>pre_settlement_degraded?: bool</code></td>
+                  <td>旧记录无此字段，恢复逻辑仅过滤 <code>asset_type == "futures"</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="flow">
+          <h2><span data-icon="flow" aria-hidden="true"></span>核心数据流与失败恢复</h2>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>期货策略执行：主连换月复权、降级与四向归一化链路</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>sequenceDiagram
+    accTitle: 期货策略执行与主连复权链路
+    participant UI as Screener.tsx
+    participant API as api/strategy.py
+    participant SS as ScreenerService
+    participant FSC as strategy_contract.py
+    participant SE as StrategyEngine
+
+    UI-&gt;&gt;API: POST /api/strategies/run (asset_type=futures)
+    API-&gt;&gt;SS: build_strategy_context(as_of, overrides_map)
+    SS-&gt;&gt;FSC: apply_futures_rollover_batch(df_hist, rollover_df, method)
+    FSC--&gt;&gt;SS: adjusted_df, applied_method, degraded_888_symbols
+    SS-&gt;&gt;SS: compute_indicators + 校正昨结 change_pct + oi_change_pct + 维表 days_to_expire
+    SS--&gt;&gt;API: StrategyDataContext
+    API-&gt;&gt;SE: engine.run(strategy_id, context, overrides)
+    SE-&gt;&gt;FSC: build_futures_basic_filter_expr + normalize_futures_signals
+    SE--&gt;&gt;API: StrategyResult (四向 hits + 降级元数据)
+    API--&gt;&gt;UI: 多空结果表 + 复权降级提示条</pre></details>
+          </figure>
+
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>夜盘/日盘期货监控评估、trading_date 去重与异步通知链路</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>sequenceDiagram
+    accTitle: 期货实时监控与异步通知链路
+    participant FQW as FuturesQuoteWorker
+    participant QS as QuoteService
+    participant MRE as MonitorRuleEngine
+    participant AS as AlertStore
+    participant EXEC as Webhook/SysNotify 线程池
+
+    FQW-&gt;&gt;QS: on_snapshot(enriched_df, trading_date, degraded_syms)
+    QS-&gt;&gt;MRE: has_asset_rules("futures")?
+    alt 无启用期货规则
+        MRE--&gt;&gt;QS: False（&lt;1ms 短路返回）
+    else 存在启用期货规则
+        QS-&gt;&gt;MRE: evaluate(df, asset_type="futures", trading_date=td)
+        QS-&gt;&gt;MRE: evaluate_futures_lifecycle(trading_date=td)
+        MRE-&gt;&gt;MRE: 按 trading_date 去重 + monotonic 冷却
+        MRE--&gt;&gt;QS: 中文告警 events[]
+        QS-&gt;&gt;AS: append_many(data_dir, events)（落盘 + SSE）
+        QS-&gt;&gt;EXEC: submit 异步投递飞书/企微/Webhook/邮件/系统通知
+    end</pre></details>
+          </figure>
+        </section>
+
+        <section id="modules">
+          <h2><span data-icon="code" aria-hidden="true"></span>变更文件与核心代码设计</h2>
+          <pre><code class="language-diff">+ backend/app/futures/strategy_contract.py          # 四向信号归一化、target_position 跃迁、期货基础过滤、主连批量复权
++ backend/app/strategy/seeds_futures/futures_dual_ma_trend.py  # 通用期货双均线多空种子策略
+! backend/app/strategy/engine.py                    # 默认期货过滤分流、四向信号收集、StrategyResult 扩展字段
+! backend/app/strategy/strategy_seeds.py            # 新增 seed_futures_builtins（.futures_seeded_v1 幂等种入）
+! backend/app/services/screener.py                  # 期货历史加载、主连复权前置、昨结口径校正、缓存键含 rollover_adjust
+! backend/app/api/strategy.py                       # 期货配置校验、配置变更清理期货缓存与运行时状态
+! backend/app/strategy/custom_signals.py            # ALLOWED_FIELDS 新增持仓量与结算价字段
+! backend/app/strategy/monitor_rules.py             # 新增 futures_lifecycle、all_main、四向事件与期货校验
+! backend/app/strategy/monitor.py                   # 期货策略四向监控、生命周期评估、trading_date 去重与 AlertStore 重启恢复
+! backend/app/services/futures_quote_worker.py      # 新增 on_snapshot 回调接线
+! backend/app/services/quote_service.py             # _evaluate_futures_monitors 短路调度与异步通知投递
+! backend/app/api/monitor_rules.py                  # RuleModel 与 /options 扩展期货配置项
+! backend/app/main.py                               # 启动种入期货种子、注入期货历史加载器与重启去重恢复
++ frontend/src/components/screener/FuturesStrategyTable.tsx    # 多空结果表与方向筛选胶囊
++ frontend/src/components/screener/FuturesBasicFilterFields.tsx # 期货专属基础过滤与复权口径表单
+! frontend/src/lib/api.ts                           # 扩展 ScreenerResult / StrategyDetail / MonitorRule / AlertEvent 类型
+! frontend/src/pages/Screener.tsx                   # 期货二级切换：策略筛选 | 行情列表
+! frontend/src/components/screener/StrategySettingsDialog.tsx  # 期货策略设置分支
+! frontend/src/components/monitor/RuleEditor.tsx    # 期货资产类型、4 类规则与 futures_lifecycle 表单校验
+! frontend/src/custom/monitor/Page.tsx              # 告警列表期货徽标、红绿多空高亮与交易日标注</code></pre>
+
+          <div data-tabs>
+            <div data-tab="期货策略精确执行顺序（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/strategy/engine.py（闭环 P0-1）
+# 1) filter_history 多日求值 → 2) 过滤 as_of 前派生 target_position 跃迁
+# 3) 切片 as_of → 4) 全量当日帧归一化先提取 exit_long/exit_short（防被开仓过滤误杀）
+# 5) 期货基础过滤 + pool 过滤 → 6) 提取 entry_long/entry_short + 评分排序
+if s.filter_history_fn:
+    df = s.filter_history_fn(history, params)
+    if not any(c in df.columns for c in FOUR_WAY_SIGNAL_COLS) and "target_position" in df.columns:
+        df = derive_four_way_from_target_position(df)
+    if "date" in df.columns:
+        df = df.filter(pl.col("date") == as_of)
+df_all_today, pre_hits = normalize_futures_signals(df, strategy_id=strategy_id)
+exit_long_hits, exit_short_hits = pre_hits["exit_long"], pre_hits["exit_short"]</code></pre>
+            </div>
+            <div data-tab="四向信号归一化（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/futures/strategy_contract.py
+def derive_four_way_from_target_position(df: pl.DataFrame) -&gt; pl.DataFrame:
+    if "target_position" not in df.columns:
+        return df
+    work = df
+    if "prev_target_position" not in work.columns:
+        if "date" in work.columns:
+            work = work.sort(["symbol", "date"]).with_columns(
+                pl.col("target_position").cast(pl.Int8).shift(1).over("symbol").alias("prev_target_position")
+            )
+        else:
+            work = work.with_columns(pl.lit(None, dtype=pl.Int8).alias("prev_target_position"))
+
+    cur = pl.col("target_position").cast(pl.Int8)
+    prev = pl.col("prev_target_position").cast(pl.Int8)
+    valid = cur.is_not_null() &amp; prev.is_not_null()  # 缺失前值 fail-closed
+    return work.with_columns(
+        (valid &amp; (prev &lt;= 0) &amp; (cur == 1)).alias("signal_entry_long"),
+        (valid &amp; (prev == 1) &amp; (cur &lt;= 0)).alias("signal_exit_long"),
+        (valid &amp; (prev &gt;= 0) &amp; (cur == -1)).alias("signal_entry_short"),
+        (valid &amp; (prev == -1) &amp; (cur &gt;= 0)).alias("signal_exit_short"),
+    )</code></pre>
+            </div>
+            <div data-tab="重启去重恢复（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/strategy/monitor.py
+def restore_futures_dedup_state(self, data_dir: Path, trading_date: _dt.date) -&gt; int:
+    from app.services import alert_store
+    td_iso = trading_date.isoformat()
+    restored = 0
+    for ev in alert_store.list_recent(data_dir, days=2):
+        if ev.get("asset_type") != "futures" or ev.get("trading_date") != td_iso:
+            continue
+        rule_id, symbol, ev_type = str(ev.get("rule_id") or ""), str(ev.get("symbol") or ""), str(ev.get("type") or "")
+        if not (rule_id and symbol and ev_type):
+            continue
+        if ev.get("source") == "strategy" and ev.get("strategy_id"):
+            self._strategy_signal_seen[(rule_id, str(ev["strategy_id"]), "futures", ev_type, symbol)] = td_iso
+            restored += 1
+        elif ev.get("source") == "futures_lifecycle":
+            self._futures_lifecycle_seen[(rule_id, symbol, ev_type)] = td_iso
+            restored += 1
+    return restored</code></pre>
+            </div>
+            <div data-tab="期货规则校验（拟议代码）">
+              <pre><code class="language-python"># 拟议代码：backend/app/strategy/monitor_rules.py
+def _validate_futures_rule(rule: dict) -&gt; None:
+    rtype = rule.get("type")
+    if rtype not in {"strategy", "signal", "price", "futures_lifecycle"}:
+        raise ValueError("期货监控仅支持 strategy / signal / price / futures_lifecycle 类型")
+    if rtype == "futures_lifecycle":
+        if rule.get("scope", "symbols") not in {"symbols", "watchlist_group", "all_main"}:
+            raise ValueError("到期与换月提醒仅支持指定合约、期货自选或全部主力合约")
+        if not rule.get("notify_expire", True) and not rule.get("notify_rollover", True):
+            raise ValueError("到期与换月提醒至少勾选一项")
+        if rule.get("notify_expire", True):
+            lead = rule.get("expire_lead_days", 10)
+            if isinstance(lead, bool) or not isinstance(lead, int) or not (1 &lt;= lead &lt;= 60):
+                raise ValueError("临近到期提前天数必须是 1 到 60 之间的整数")</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <section id="risks">
+          <h2><span data-icon="metrics" aria-hidden="true"></span>风险控制与兼容性</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>风险点</th><th>缓解措施</th></tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>通用 <code>compute_indicators</code> 覆写期货 <code>change_pct</code></td>
+                  <td>期货路径在指标计算后显式按 <code>pre_settlement</code>（缺失降级 <code>prev_close</code>）覆写 <code>change_pct</code> 与 <code>oi_change_pct</code></td>
+                </tr>
+                <tr>
+                  <td>夜盘跨零点与服务重启重复告警</td>
+                  <td>监控全链路以 <code>trading_date</code> 替代 <code>cn_today()</code>；期货策略四向信号以 <code>_strategy_signal_seen</code> 为当日权威去重判据（不吞首轮新信号，启动时从 <code>alerts.jsonl</code> 恢复当日去重键）；冷却用单调时钟；<code>_body_with_quote</code> 对已含 <code>现价 </code> 的正文跳过二次追加</td>
+                </tr>
+                <tr>
+                  <td>期货筛选污染 A 股盘后全局缓存</td>
+                  <td>前端期货筛选统一走 <code>POST /api/strategies/run</code>（且策略列表直读 <code>asset_types</code> 含 <code>futures</code> 的策略，不依赖股票策略池）；后端 <code>/api/screener/run_preset</code> 增补 <code>asset_type == "stock"</code> 写盘守卫</td>
+                </tr>
+                <tr>
+                  <td>慢 Webhook 阻塞 <code>FuturesQuoteWorker</code></td>
+                  <td>无期货规则 &lt;1ms 短路；评估异常隔离；通知全量提交既有 <code>_WEBHOOK_EXECUTOR</code> / <code>_SYSNOTIFY_EXECUTOR</code></td>
+                </tr>
+                <tr>
+                  <td>历史配置与 A 股回归</td>
+                  <td>所有新增字段可选带默认值，旧 <code>strategy_overrides</code> / <code>monitor_rules</code> / <code>alerts.jsonl</code> 零迁移兼容</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="summary">
+          <h2><span data-icon="summary" aria-hidden="true"></span>方案小结</h2>
+          <p>本方案通过新增单一高内聚域模块 <code>backend/app/futures/strategy_contract.py</code>，在不膨胀核心引擎的前提下完整交付期货四向多空策略、期货专属基础过滤与主连换月复权降级；监控侧直接复用 <code>MonitorRuleEngine</code>、<code>AlertStore</code> 与既有异步通知线程池，以 <code>trading_date</code> 解决夜盘跨零点与重启去重问题，并以最小增量改造前端筛选页与监控中心，确保 A 股/ETF/指数存量零回归。</p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

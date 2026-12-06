@@ -3,7 +3,13 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, BarChart3, Building2, ChartNoAxesCombined, Check, ChevronDown, ChevronUp, Eraser, Layers3, ListPlus, Plus, RadioTower, Save, Search, Siren, Tags, TrendingUp, Waypoints, X } from 'lucide-react'
 import { api, genRuleId, type MonitorRule, type MonitorCondition, type SectorKind, type SectorMonitorTarget, type StrategyNotifyEvent } from '@/lib/api'
-import { DEFAULT_STRATEGY_NOTIFY_EVENTS, LEGACY_STRATEGY_NOTIFY_EVENTS, STRATEGY_NOTIFY_EVENT_OPTIONS } from '@/lib/strategyMonitorEvents'
+import {
+  DEFAULT_FUTURES_STRATEGY_NOTIFY_EVENTS,
+  DEFAULT_STRATEGY_NOTIFY_EVENTS,
+  FUTURES_STRATEGY_NOTIFY_EVENT_OPTIONS,
+  LEGACY_STRATEGY_NOTIFY_EVENTS,
+  STRATEGY_NOTIFY_EVENT_OPTIONS,
+} from '@/lib/strategyMonitorEvents'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { boardTag } from '@/components/stock-table/primitives'
@@ -170,8 +176,14 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   })
   const [strategyQuery, setStrategyQuery] = useState('')
   const [strategyCategory, setStrategyCategory] = useState<'all' | 'custom' | 'ai' | 'composite'>('all')
-  // 标的搜索资产类型: ETF 一并搜股票; 指数只搜指数; 否则只搜股票。
-  const symbolAssetTypes = assetType === 'etf' ? 'stock,etf' : assetType === 'index' ? 'index' : 'stock'
+  // 标的搜索资产类型: ETF 一并搜股票; 指数只搜指数; 期货只搜期货; 否则只搜股票。
+  const symbolAssetTypes = assetType === 'futures'
+    ? 'futures'
+    : assetType === 'etf'
+      ? 'stock,etf'
+      : assetType === 'index'
+        ? 'index'
+        : 'stock'
   const symbolSearch = useQuery({
     queryKey: QK.instrumentSearch(symbolQuery, symbolAssetTypes),
     queryFn: () => api.instrumentSearch(symbolQuery, 20, symbolAssetTypes),
@@ -235,6 +247,25 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         } else if (!Number.isFinite(d.threshold_volume) || (d.threshold_volume ?? 0) < 1) {
           throw new Error('单轮放量阈值必须是 ≥1 的手数')
         }
+      } else if (d.type === 'futures_lifecycle') {
+        delete d.score_min
+        delete d.score_max
+        d.conditions = []
+        delete d.notify_events
+        const notifyExpire = d.notify_expire !== false
+        const notifyRollover = d.notify_rollover !== false
+        if (!notifyExpire && !notifyRollover) {
+          throw new Error('到期与换月提醒至少勾选一项（临近到期提醒或主力换月提醒）')
+        }
+        if (notifyExpire) {
+          const lead = Number(d.expire_lead_days ?? 10)
+          if (!Number.isInteger(lead) || lead < 1 || lead > 60) {
+            throw new Error('临近到期提前天数必须是 1 到 60 之间的整数')
+          }
+          d.expire_lead_days = lead
+        }
+        d.notify_expire = notifyExpire
+        d.notify_rollover = notifyRollover
       } else {
         delete d.score_min
         delete d.score_max
@@ -246,7 +277,7 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         }
       }
       if (d.type !== 'sector' && d.scope === 'symbols' && d.symbols.length === 0) throw new Error('请选择至少一只标的')
-      if (d.type !== 'sector' && d.scope === 'watchlist_group' && !d.group_id) throw new Error('请选择一个自选分组')
+      if (d.type !== 'sector' && d.scope === 'watchlist_group' && d.asset_type !== 'futures' && !d.group_id) throw new Error('请选择一个自选分组')
       return api.monitorRuleSave(d)
     },
     onSuccess: () => {
@@ -417,15 +448,28 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
     ? '分时穿越信号需逐股订阅, 暂不支持自选分组作用域'
     : intradaySupport?.reason
   // 指数: 监控类型仅 signal/price (无涨跌停/策略/封单语义)
+  // 期货: 监控类型收敛为 strategy/signal/price/futures_lifecycle
   // date: 由「持仓提醒」页 (批次派生) 生成, 监控中心不手工创建
-  const visibleTypes = (options.data?.types ?? []).filter(
-    t => t.key !== 'date' && (assetType !== 'index' || t.key === 'signal' || t.key === 'price'),
-  )
-  // 指数: 作用范围仅 symbols (无全市场/板块语义); ETF: 不支持自选分组 (分组为个股)
-  const visibleScopes = (options.data?.scopes ?? []).filter(
-    s => (assetType !== 'index' || s.key === 'symbols')
-      && (assetType === 'stock' || s.key !== 'watchlist_group'),
-  )
+  const visibleTypes = (options.data?.types ?? []).filter(t => {
+    if (t.key === 'date') return false
+    if (assetType === 'futures') {
+      return ['strategy', 'signal', 'price', 'futures_lifecycle'].includes(t.key)
+    }
+    if (t.key === 'futures_lifecycle') return false
+    return assetType !== 'index' || t.key === 'signal' || t.key === 'price'
+  })
+  // 指数: 作用范围仅 symbols; ETF: 不支持自选分组; 期货: 支持 symbols/watchlist_group/all_main (+ all 非生命周期)
+  const visibleScopes = (options.data?.scopes ?? []).filter(s => {
+    if (assetType === 'futures') {
+      if (draft.type === 'futures_lifecycle') {
+        return ['symbols', 'watchlist_group', 'all_main'].includes(s.key)
+      }
+      return ['symbols', 'watchlist_group', 'all_main', 'all'].includes(s.key)
+    }
+    if (s.key === 'all_main') return false
+    return (assetType !== 'index' || s.key === 'symbols')
+      && (assetType === 'stock' || s.key !== 'watchlist_group')
+  })
   const sectorKind = draft.sector_kind ?? 'index'
   const sectorTargets = options.data?.sector_targets?.[sectorKind] ?? []
   const visibleSectorTargets = sectorTargets.filter(target => {
@@ -565,39 +609,66 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         </button>
       </div>
 
-      {/* 资产类型: 股票 / ETF / 指数 (个股极简模式不显示; 板块/异动仅个股) */}
+      {/* 资产类型: 股票 / ETF / 指数 / 期货 (个股极简模式不显示; 板块/异动仅个股) */}
       {!simple && draft.type !== 'sector' && draft.type !== 'abnormal' && (
         <div className="space-y-1.5">
           <span className="text-[11px] text-muted">资产类型</span>
           <div className="inline-flex h-9 rounded-btn border border-border overflow-hidden">
-            {(['stock', 'etf', 'index'] as const).map(t => (
+            {(['stock', 'etf', 'index', 'futures'] as const).map(t => (
               <button
                 key={t}
                 type="button"
                 aria-pressed={assetType === t}
                 onClick={() => {
                   if (assetType === t) return
-                  setDraft(d => ({
-                    ...d,
-                    asset_type: t,
-                    strategy_id: null,
-                    symbols: [],
-                    type: t === 'index' && d.type !== 'signal' && d.type !== 'price' ? 'signal' : d.type,
-                    // 指数仅指定标的; ETF 不支持分组作用域 (自选分组为个股)
-                    scope: t === 'index' || (t !== 'stock' && d.scope === 'watchlist_group')
-                      ? 'symbols'
-                      : d.scope,
-                  }))
+                  setDraft(d => {
+                    const nextType: MonitorRule['type'] =
+                      t === 'index' && d.type !== 'signal' && d.type !== 'price'
+                        ? 'signal'
+                        : t === 'futures' && !['strategy', 'signal', 'price', 'futures_lifecycle'].includes(d.type)
+                          ? 'strategy'
+                          : t !== 'futures' && d.type === 'futures_lifecycle'
+                            ? 'signal'
+                            : d.type
+                    const nextScope: MonitorRule['scope'] =
+                      t === 'index'
+                        ? 'symbols'
+                        : t === 'futures'
+                          ? (nextType === 'futures_lifecycle' ? 'watchlist_group' : 'all_main')
+                          : (t !== 'stock' && (d.scope === 'watchlist_group' || d.scope === 'all_main')) || d.scope === 'all_main'
+                            ? 'symbols'
+                            : d.scope
+                    return {
+                      ...d,
+                      asset_type: t,
+                      strategy_id: null,
+                      symbols: [],
+                      group_id: null,
+                      type: nextType,
+                      scope: nextScope,
+                      notify_events: nextType === 'strategy'
+                        ? [...(t === 'futures' ? DEFAULT_FUTURES_STRATEGY_NOTIFY_EVENTS : DEFAULT_STRATEGY_NOTIFY_EVENTS)]
+                        : undefined,
+                    }
+                  })
                   setStrategyQuery('')
                   setStrategyCategory('all')
                 }}
                 className={`h-full px-4 text-xs font-medium transition-colors cursor-pointer
                   ${assetType === t ? 'bg-accent/10 text-accent' : 'text-muted hover:text-foreground'}`}
               >
-                {t === 'stock' ? '股票' : t === 'etf' ? 'ETF' : '指数'}
+                {t === 'stock' ? '股票' : t === 'etf' ? 'ETF' : t === 'index' ? '指数' : '期货'}
               </button>
             ))}
           </div>
+          {assetType === 'futures' && !prefs?.futures_realtime_enabled && (
+            <div className="flex items-center justify-between gap-2 rounded-btn border border-warning/35 bg-warning/10 px-3 py-1.5 text-[11px] text-warning">
+              <span>当前未开启期货实时行情，规则将在开启后生效</span>
+              <Link to="/settings" className="shrink-0 underline underline-offset-2 font-medium hover:opacity-80">
+                去开启
+              </Link>
+            </div>
+          )}
         </div>
       )}
 
@@ -621,11 +692,18 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                     // 轮询放量依赖全市场股票快照, 仅支持个股
                     asset_type: type === 'volume_delta' ? 'stock' : d.asset_type,
                     notify_events: type === 'strategy'
-                      ? [...(d.notify_events ?? DEFAULT_STRATEGY_NOTIFY_EVENTS)]
+                      ? [...(d.notify_events ?? (d.asset_type === 'futures' ? DEFAULT_FUTURES_STRATEGY_NOTIFY_EVENTS : DEFAULT_STRATEGY_NOTIFY_EVENTS))]
                       : undefined,
-                    scope: type === 'sector' || type === 'abnormal' || type === 'volume_delta'
-                      ? 'all'
-                      : type === 'strategy' && d.scope === 'symbols' && d.symbols.length === 0 ? 'all' : d.scope,
+                    scope: type === 'futures_lifecycle'
+                      ? (['symbols', 'watchlist_group', 'all_main'].includes(d.scope) ? d.scope : 'watchlist_group')
+                      : type === 'sector' || type === 'abnormal' || type === 'volume_delta'
+                        ? 'all'
+                        : type === 'strategy' && d.scope === 'symbols' && d.symbols.length === 0
+                          ? (d.asset_type === 'futures' ? 'all_main' : 'all')
+                          : d.scope,
+                    notify_expire: type === 'futures_lifecycle' ? (d.notify_expire ?? true) : d.notify_expire,
+                    notify_rollover: type === 'futures_lifecycle' ? (d.notify_rollover ?? true) : d.notify_rollover,
+                    expire_lead_days: type === 'futures_lifecycle' ? (d.expire_lead_days ?? 10) : d.expire_lead_days,
                     // 轮询放量: 冷却期默认 300s (持续放量会连续多轮达标); 切走时还原 3600
                     cooldown_seconds: type === 'volume_delta' && d.type !== 'volume_delta' ? 300
                       : type !== 'volume_delta' && d.type === 'volume_delta' ? 3600
@@ -1257,8 +1335,8 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
         </div>
       </div>}
 
-      {/* 触发条件 (非 strategy) */}
-      {draft.type !== 'strategy' && draft.type !== 'sector' && draft.type !== 'abnormal' && draft.type !== 'volume_delta' && (
+      {/* 触发条件 (非 strategy / futures_lifecycle) */}
+      {draft.type !== 'strategy' && draft.type !== 'sector' && draft.type !== 'abnormal' && draft.type !== 'volume_delta' && draft.type !== 'futures_lifecycle' && (
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-muted">触发条件</span>
@@ -1456,7 +1534,29 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
               <span className="text-[9px] text-muted">至少选择一项</span>
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
-              {(['signal', 'pool'] as const).map(group => (
+              {assetType === 'futures' ? (
+                (['long', 'short'] as const).map(group => (
+                  <div key={group} className="rounded-btn border border-border bg-base p-2.5">
+                    <div className="mb-2 text-[10px] font-medium text-secondary">
+                      {group === 'long' ? '多头信号' : '空头信号'}
+                    </div>
+                    <div className="space-y-2">
+                      {FUTURES_STRATEGY_NOTIFY_EVENT_OPTIONS.filter(option => option.group === group).map(option => (
+                        <label key={option.key} className="flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={(draft.notify_events ?? DEFAULT_FUTURES_STRATEGY_NOTIFY_EVENTS).includes(option.key)}
+                            onChange={() => toggleStrategyEvent(option.key)}
+                            className="h-3.5 w-3.5 accent-accent cursor-pointer"
+                          />
+                          <span className="text-[11px] text-foreground">{option.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              ) : (
+              (['signal', 'pool'] as const).map(group => (
                 <div key={group} className="rounded-btn border border-border bg-base p-2.5">
                   <div className="mb-2 text-[10px] font-medium text-secondary">
                     {group === 'signal' ? '交易信号' : '策略结果'}
@@ -1475,10 +1575,56 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
                     ))}
                   </div>
                 </div>
-              ))}
+              ))
+              )}
             </div>
             {(draft.notify_events ?? LEGACY_STRATEGY_NOTIFY_EVENTS).length === 0 && (
               <div className="mt-2 text-[10px] text-danger">至少选择一个通知事件</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 期货到期与换月提醒配置 (futures_lifecycle) */}
+      {draft.type === 'futures_lifecycle' && (
+        <div className="space-y-3 rounded-btn border border-border bg-surface p-3">
+          <div className="text-[11px] font-medium text-secondary">到期与换月提醒选项</div>
+          <div className="space-y-2.5">
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.notify_expire !== false}
+                onChange={e => setDraft(d => ({ ...d, notify_expire: e.target.checked }))}
+                className="h-3.5 w-3.5 accent-accent cursor-pointer"
+              />
+              <span className="text-xs text-foreground">临近到期提醒</span>
+              {draft.notify_expire !== false && (
+                <span className="ml-2 inline-flex items-center gap-1.5 text-[11px] text-muted">
+                  提前
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    step={1}
+                    value={draft.expire_lead_days ?? 10}
+                    onChange={e => setDraft(d => ({ ...d, expire_lead_days: Number(e.target.value) }))}
+                    className="h-7 w-16 rounded border border-border bg-base px-2 text-center font-mono text-xs text-foreground focus:border-accent/50 focus:outline-none"
+                  />
+                  天（1–60 自然日）
+                </span>
+              )}
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.notify_rollover !== false}
+                onChange={e => setDraft(d => ({ ...d, notify_rollover: e.target.checked }))}
+                className="h-3.5 w-3.5 accent-accent cursor-pointer"
+              />
+              <span className="text-xs text-foreground">主力换月提醒（检测主力连续合约当日切换旧主力 → 新主力）</span>
+            </label>
+            {draft.notify_expire === false && draft.notify_rollover === false && (
+              <div className="text-[10px] text-danger">至少勾选一项提醒</div>
             )}
           </div>
         </div>

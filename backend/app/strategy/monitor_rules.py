@@ -25,11 +25,25 @@ from app.strategy.intraday_signals import uses_intraday_signals
 
 # ── 常量 ────────────────────────────────────────────────
 ID_RE = re.compile(r"^[a-z0-9_]{1,40}$")
-RULE_TYPES = {"strategy", "signal", "price", "market", "ladder", "sector", "abnormal", "volume_delta", "date"}
-SCOPES = {"symbols", "all", "sector", "watchlist_group"}
+RULE_TYPES = {
+    "strategy", "signal", "price", "market", "ladder",
+    "sector", "abnormal", "volume_delta", "date", "futures_lifecycle",
+}
+SCOPES = {"symbols", "all", "sector", "watchlist_group", "all_main"}
 LOGICS = {"and", "or"}
 DIRECTIONS = {"entry", "exit", "both"}
-STRATEGY_NOTIFY_EVENTS = {"buy_signal", "sell_signal", "pool_entry", "pool_exit"}
+EQUITY_STRATEGY_NOTIFY_EVENTS = frozenset({"buy_signal", "sell_signal", "pool_entry", "pool_exit"})
+STRATEGY_NOTIFY_EVENTS = {
+    "buy_signal", "sell_signal", "pool_entry", "pool_exit",
+    "entry_long", "exit_long", "entry_short", "exit_short",
+}
+FUTURES_RULE_TYPES = frozenset({"strategy", "signal", "price", "futures_lifecycle"})
+FUTURES_SCOPES = frozenset({"symbols", "watchlist_group", "all_main", "all"})
+FUTURES_LIFECYCLE_SCOPES = frozenset({"symbols", "watchlist_group", "all_main"})
+FUTURES_STRATEGY_NOTIFY_EVENTS = frozenset({
+    "entry_long", "exit_long", "entry_short", "exit_short",
+    "pool_entry", "pool_exit",
+})
 SEVERITIES = {"info", "warn", "critical"}
 OPS = {">", ">=", "<", "<=", "==", "!="}
 # ladder 规则: 封单监控的指标 (量=手, 额=元)
@@ -124,6 +138,31 @@ def validate(rule: dict) -> None:
         if uses_intraday_signals(rule):
             raise ValueError("指数无本地分钟K数据, 不支持分时信号条件")
 
+    # 期货规则校验
+    if rule.get("asset_type") == "futures":
+        rtype_f = rule.get("type")
+        if rtype_f not in FUTURES_RULE_TYPES:
+            raise ValueError(f"期货监控仅支持 {sorted(FUTURES_RULE_TYPES)} 类型")
+        scope_f = rule.get("scope", "symbols")
+        if rtype_f == "futures_lifecycle":
+            if scope_f not in FUTURES_LIFECYCLE_SCOPES:
+                raise ValueError("到期与换月提醒仅支持指定合约、期货自选或全部主力合约")
+            notify_expire = bool(rule.get("notify_expire", True))
+            notify_rollover = bool(rule.get("notify_rollover", True))
+            if not notify_expire and not notify_rollover:
+                raise ValueError("到期与换月提醒至少勾选一项（临近到期提醒或主力换月提醒）")
+            if notify_expire:
+                lead = rule.get("expire_lead_days", 10)
+                if isinstance(lead, bool) or not isinstance(lead, int) or not (1 <= lead <= 60):
+                    raise ValueError("临近到期提前天数必须是 1 到 60 之间的整数")
+        elif scope_f not in FUTURES_SCOPES:
+            raise ValueError(f"期货监控不支持作用域 {scope_f!r}")
+    else:
+        if rule.get("type") == "futures_lifecycle":
+            raise ValueError("到期与换月提醒仅支持期货资产类型")
+        if rule.get("scope") == "all_main":
+            raise ValueError("全部主力合约作用域仅支持期货资产类型")
+
     # 策略类型: 需要 strategy_id + direction,conditions 可空
     if rule.get("type") == "strategy":
         if not rule.get("strategy_id"):
@@ -133,7 +172,12 @@ def validate(rule: dict) -> None:
         notify_events = rule.get("notify_events")
         if not isinstance(notify_events, list) or not notify_events:
             raise ValueError("策略类型规则至少选择一个通知事件")
-        invalid_events = set(notify_events) - STRATEGY_NOTIFY_EVENTS
+        allowed_events = (
+            FUTURES_STRATEGY_NOTIFY_EVENTS
+            if rule.get("asset_type") == "futures"
+            else EQUITY_STRATEGY_NOTIFY_EVENTS
+        )
+        invalid_events = set(notify_events) - allowed_events
         if invalid_events:
             raise ValueError(f"notify_events 包含非法事件: {sorted(invalid_events)}")
         score_min = rule.get("score_min")
@@ -237,6 +281,10 @@ def validate(rule: dict) -> None:
             raise ValueError("lead_days 必须是非负整数 (提前提醒天数)")
         if rule.get("conditions"):
             raise ValueError("日期提醒规则不支持行情 conditions")
+    elif rule.get("type") == "futures_lifecycle":
+        # 期货到期与换月提醒: 校验已在期货专属块完成, 不支持行情 conditions
+        if rule.get("conditions"):
+            raise ValueError("到期与换月提醒不支持行情 conditions")
     else:
         # 信号/价格/市场类型: 需要 conditions
         conds = rule.get("conditions")
@@ -274,11 +322,17 @@ def validate(rule: dict) -> None:
     if rule.get("scope") == "watchlist_group":
         # 动态绑定自选分组: 评估时实时解析成员 (分组后续增删自动生效)。
         # 分组存在性由 API 层在保存时校验 (strategy 层不依赖 services)。
+        # 期货自选允许 group_id 为空 (默认匹配全部期货自选合约)。
+        at = rule.get("asset_type", "stock")
         gid = rule.get("group_id")
-        if not isinstance(gid, str) or not gid.strip():
-            raise ValueError("scope=watchlist_group 时必须选择自选分组")
-        if rule.get("asset_type", "stock") != "stock":
-            raise ValueError("自选分组作用域仅支持个股")
+        if at == "futures":
+            if gid is not None and not isinstance(gid, str):
+                raise ValueError("group_id 必须是字符串或 null")
+        elif at == "stock":
+            if not isinstance(gid, str) or not gid.strip():
+                raise ValueError("scope=watchlist_group 时必须选择自选分组")
+        else:
+            raise ValueError("自选分组作用域仅支持个股或期货")
     if uses_intraday_signals(rule) and rule.get("scope") != "symbols":
         raise ValueError("分时穿越信号仅支持指定标的")
     # sector 作用域的板块 JOIN 尚未实现: _apply_scope 目前会退化为「全市场」,
@@ -300,8 +354,16 @@ def normalize(rule: dict) -> dict:
     r = dict(rule)
     r.setdefault("enabled", True)
     r.setdefault("asset_type", "stock")
-    # sector/abnormal 默认全市场 (sector 随后强制 all; abnormal 支持指定标的)
-    r.setdefault("scope", "all" if r.get("type") in {"sector", "abnormal", "volume_delta"} else "symbols")
+    # sector/abnormal 默认全市场 (sector 随后强制 all; abnormal 支持指定标的);
+    # futures_lifecycle 默认期货自选 (watchlist_group)
+    r.setdefault(
+        "scope",
+        "watchlist_group"
+        if r.get("type") == "futures_lifecycle"
+        else "all"
+        if r.get("type") in {"sector", "abnormal", "volume_delta"}
+        else "symbols",
+    )
     r.setdefault("symbols", [])
     r.setdefault("group_id", None)
     # watchlist_group 作用域: 成员动态来自分组, symbols 不参与; 其他作用域清掉残留 group_id
@@ -325,8 +387,11 @@ def normalize(rule: dict) -> dict:
         r.setdefault("score_min", None)
         r.setdefault("score_max", None)
         if r.get("notify_events") is None:
-            # 兼容统一监控上线后的旧规则: 当时实际行为是同时通知进入和移出。
-            r["notify_events"] = ["pool_entry", "pool_exit"]
+            if r.get("asset_type") == "futures":
+                r["notify_events"] = ["entry_long", "entry_short"]
+            else:
+                # 兼容统一监控上线后的旧规则: 当时实际行为是同时通知进入和移出。
+                r["notify_events"] = ["pool_entry", "pool_exit"]
         else:
             r["notify_events"] = list(dict.fromkeys(r["notify_events"]))
     else:
@@ -355,6 +420,14 @@ def normalize(rule: dict) -> dict:
         r["conditions"] = []
         r.setdefault("remind_date", None)
         r["lead_days"] = int(r.get("lead_days") or 0)
+        r["cooldown_seconds"] = 86400
+    # futures_lifecycle 专属默认字段 (期货到期与换月提醒)
+    if r.get("type") == "futures_lifecycle":
+        r["conditions"] = []
+        r.setdefault("notify_expire", True)
+        r.setdefault("notify_rollover", True)
+        if r.get("expire_lead_days") is None:
+            r["expire_lead_days"] = 10
         r["cooldown_seconds"] = 86400
     # abnormal 专属默认字段 (异动边缘监控)
     r.setdefault("abnormal_window", "any")

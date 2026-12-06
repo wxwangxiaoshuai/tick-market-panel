@@ -148,6 +148,12 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "turnover_rate":           "换手率",
     "consecutive_limit_ups":   "连板数",
     "consecutive_limit_downs": "连跌数",
+    # ── 期货专属字段 ──────────────────────────────────────
+    "open_interest":           "持仓量(手)",
+    "oi_change":               "日增仓(手)",
+    "oi_change_pct":           "持仓量变化比例(小数)",
+    "pre_settlement":          "昨结算价",
+    "settlement_price":        "结算价",
     # ── 基础指标 ─────────────────────────────────────────
     "prev_close":              "前收盘价",
     "change_pct":              "日涨跌幅(小数, 如 0.05 = 5%)",

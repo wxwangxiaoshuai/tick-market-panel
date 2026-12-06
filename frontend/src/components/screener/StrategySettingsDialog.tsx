@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
 import { X, Settings2, RotateCcw, Save, Filter, Star, TrendingUp, Sparkles, Layers, Plus, Trash2, SlidersHorizontal } from 'lucide-react'
-import { api, type StrategyDetail, type StrategyParamDef, type CompositeChildInfo, type ScoringDirection, type CustomSignalCondition } from '@/lib/api'
+import { api, type StrategyDetail, type StrategyParamDef, type CompositeChildInfo, type ScoringDirection, type CustomSignalCondition, type RolloverAdjustMethod } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { toPercentages, normalizeWeights } from '@/lib/weights'
@@ -16,6 +16,7 @@ import { ConditionEditor } from '@/components/signals/ConditionEditor'
 import { Modal } from '@/components/Modal'
 import { ScoringEditor } from '@/components/ScoringEditor'
 import { StrategyExportButton } from './StrategyExportButton'
+import { FuturesBasicFilterFields } from './FuturesBasicFilterFields'
 
 // 内置列名 → 中文标签
 const FIELD_LABEL: Record<string, string> = {}
@@ -69,6 +70,11 @@ interface SnapshotInput {
   td: number | null
   en: string[]
   ex: string[]
+  el: string[]
+  xl: string[]
+  es: string[]
+  xs: string[]
+  rollover: RolloverAdjustMethod
   children: { id: string; w: number }[]
 }
 
@@ -81,11 +87,12 @@ function buildSnapshot(v: SnapshotInput) {
     info: JSON.stringify({ name: v.name, desc: v.desc, limit: v.limit ?? null }),
     screen: JSON.stringify({
       bf: { ...v.bf, enabled: v.enabled },
+      rollover: v.rollover,
       params: v.params,
       overlay: v.overlay.map(c => ({ left: c.left, op: c.op, right: c.right, leftDays: c.leftDays ?? 0, rightDays: c.rightDays ?? 0 })),
     }),
     scoring: JSON.stringify({ s: v.scoring, d: v.dirs }),
-    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex }),
+    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex, el: v.el, xl: v.xl, es: v.es, xs: v.xs }),
     children: JSON.stringify(v.children),
   }
 }
@@ -323,6 +330,11 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
   const [ttpDrawdown, setTtpDrawdown] = useState<number | null>(null)
   const [entrySignals, setEntrySignals] = useState<string[]>([])
   const [exitSignals, setExitSignals] = useState<string[]>([])
+  const [entryLongSignals, setEntryLongSignals] = useState<string[]>([])
+  const [exitLongSignals, setExitLongSignals] = useState<string[]>([])
+  const [entryShortSignals, setEntryShortSignals] = useState<string[]>([])
+  const [exitShortSignals, setExitShortSignals] = useState<string[]>([])
+  const [rolloverAdjust, setRolloverAdjust] = useState<RolloverAdjustMethod>('back_diff')
   const [displayLimit, setDisplayLimit] = useState<number | null>(null)
   const [basicFilterEnabled, setBasicFilterEnabled] = useState(true)
   // 叠加条件 (每策略 overlay 硬过滤; 仅日线 polars_expr / matrix_native 支持)
@@ -369,14 +381,22 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
         .filter(g => g.fields.length > 0)
     : overlayOptions.data?.groups
 
+  const isFuturesStrategy = Boolean(
+    detail
+    && detail.asset_types.includes('futures')
+    && !detail.asset_types.includes('stock')
+    && !detail.asset_types.includes('etf'),
+  )
+
   // 加载策略详情 → 编辑状态 (初始加载与「重置默认」后共用, 保证两边归一化口径一致)
   const loadIntoState = useCallback((d: StrategyDetail) => {
     setDetail(d)
     setStrategyName(d.name ?? '')
     setStrategyDesc(d.description ?? '')
-    // 确保 boards 有默认值
+    const isFut = d.asset_types.includes('futures') && !d.asset_types.includes('stock') && !d.asset_types.includes('etf')
+    // 确保股票策略 boards 有默认值；期货策略不注入 A 股 boards
     const bf = { ...d.basic_filter }
-    if (!bf.boards) bf.boards = ALL_BOARDS
+    if (!isFut && !bf.boards) bf.boards = ALL_BOARDS
     const enabled = d.basic_filter?.enabled !== false
     setBasicFilter(bf)
     setBasicFilterEnabled(enabled)
@@ -391,6 +411,16 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
     setTtpDrawdown(d.trailing_take_profit_drawdown)
     setEntrySignals(d.entry_signals ?? [])
     setExitSignals(d.exit_signals ?? [])
+    const el = d.entry_long_signals ?? []
+    const xl = d.exit_long_signals ?? []
+    const es = d.entry_short_signals ?? []
+    const xs = d.exit_short_signals ?? []
+    const roll: RolloverAdjustMethod = d.rollover_adjust ?? 'back_diff'
+    setEntryLongSignals(el)
+    setExitLongSignals(xl)
+    setEntryShortSignals(es)
+    setExitShortSignals(xs)
+    setRolloverAdjust(roll)
     const overlay = (d.overlay_filter ?? []).map(c => ({ leftDays: 0, rightDays: 0, ...c }))
     setOverlayFilter(overlay)
     setDisplayLimit(d.display_limit ?? null)
@@ -410,6 +440,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
       tp: d.take_profit, ts: d.trailing_stop,
       ta: d.trailing_take_profit_activate, td: d.trailing_take_profit_drawdown,
       en: d.entry_signals ?? [], ex: d.exit_signals ?? [],
+      el, xl, es, xs, rollover: roll,
       children: children.map(c => ({ id: c.id, w: Math.round(c.weight) })),
     }))
   }, [])
@@ -435,8 +466,10 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
     sl: stopLoss, mh: maxHoldDays,
     tp: takeProfit, ts: trailingStop, ta: ttpActivate, td: ttpDrawdown,
     en: entrySignals, ex: exitSignals,
+    el: entryLongSignals, xl: exitLongSignals, es: entryShortSignals, xs: exitShortSignals,
+    rollover: rolloverAdjust,
     children: compositeChildren.map(c => ({ id: c.id, w: Math.round(c.weight) })),
-  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, compositeChildren])
+  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, entryLongSignals, exitLongSignals, entryShortSignals, exitShortSignals, rolloverAdjust, compositeChildren])
 
   const dirty = useMemo(() => {
     if (!baseline) return { info: false, screen: false, scoring: false, trading: false, children: false }
@@ -484,6 +517,13 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
         max_hold_days: maxHoldDays,
         entry_signals: entrySignals,
         exit_signals: exitSignals,
+        ...(isFuturesStrategy ? {
+          rollover_adjust: rolloverAdjust,
+          entry_long_signals: entryLongSignals,
+          exit_long_signals: exitLongSignals,
+          entry_short_signals: entryShortSignals,
+          exit_short_signals: exitShortSignals,
+        } : {}),
         display_limit: displayLimit,
         // 叠加条件: 仅支持的策略类型随保存提交 (composite/minute 后端会拒绝);
         // 含「前N日」偏移 (leftDays/rightDays), 与信号库同一套条件结构
@@ -680,6 +720,14 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                             </button>
                           </>}
                         >
+                          {isFuturesStrategy ? (
+                            <FuturesBasicFilterFields
+                              basicFilter={basicFilter}
+                              onChangeFilter={setBF}
+                              rolloverAdjust={rolloverAdjust}
+                              onChangeRolloverAdjust={setRolloverAdjust}
+                            />
+                          ) : (
                           <div className="space-y-2">
                             <RangeField label="价格" minVal={basicFilter.price_min} maxVal={basicFilter.price_max} onMinChange={v => setBF('price_min', v)} onMaxChange={v => setBF('price_max', v)} unit="元" step="1" />
                             <RangeField label="流通市值" minVal={basicFilter.float_cap_min != null ? basicFilter.float_cap_min / 1e8 : null} maxVal={basicFilter.float_cap_max != null ? basicFilter.float_cap_max / 1e8 : null} onMinChange={v => setBF('float_cap_min', v != null ? v * 1e8 : null)} onMaxChange={v => setBF('float_cap_max', v != null ? v * 1e8 : null)} unit="亿" step="5" />
@@ -704,6 +752,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                                 className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${basicFilter.exclude_st ? 'border-danger/40 bg-danger/10 text-danger' : 'border-border bg-base text-muted hover:border-danger/30'}`}>{basicFilter.exclude_st ? '排除' : '包含'}</button>
                             </div>
                           </div>
+                          )}
                         </Card>
 
                         <Card
@@ -819,6 +868,22 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                         </div>
                       </Card>
 
+                      {isFuturesStrategy ? (
+                        <div className="grid grid-cols-2 items-start gap-3">
+                          <Card icon={TrendingUp} title="开多信号" accent="text-danger">
+                            <SignalPicker signals={entryLongSignals} onChange={setEntryLongSignals} kind="entry" options={{ variant: 'dialog' }} />
+                          </Card>
+                          <Card icon={TrendingUp} title="平多信号" accent="text-bear">
+                            <SignalPicker signals={exitLongSignals} onChange={setExitLongSignals} kind="exit" options={{ variant: 'dialog' }} />
+                          </Card>
+                          <Card icon={TrendingUp} title="开空信号" accent="text-bear">
+                            <SignalPicker signals={entryShortSignals} onChange={setEntryShortSignals} kind="entry" options={{ variant: 'dialog' }} />
+                          </Card>
+                          <Card icon={TrendingUp} title="平空信号" accent="text-danger">
+                            <SignalPicker signals={exitShortSignals} onChange={setExitShortSignals} kind="exit" options={{ variant: 'dialog' }} />
+                          </Card>
+                        </div>
+                      ) : (
                       <div className="grid grid-cols-2 items-start gap-3">
                         <Card
                           icon={TrendingUp}
@@ -844,6 +909,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                           </div>
                         </Card>
                       </div>
+                      )}
                     </div>
                   </div>
 

@@ -19,6 +19,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { DatePicker } from '@/components/DatePicker'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { FuturesQuotesPanel } from '@/components/FuturesQuotesPanel'
+import { FuturesStrategyTable } from '@/components/screener/FuturesStrategyTable'
 import { type NavItem } from '@/lib/listNav'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { useStrategyPool } from '@/lib/useStrategyPool'
@@ -65,6 +66,12 @@ const SHOW_STRATEGY_STORE = false
 
 export function Screener() {
   const [assetType, setAssetType] = useState<'stock' | 'etf' | 'futures'>('stock')
+  const [futuresSubView, setFuturesSubView] = useState<'strategy' | 'quotes'>('strategy')
+  const [futuresDate, setFuturesDate] = useState<string>('')
+  const [futuresActiveStrategy, setFuturesActiveStrategy] = useState<string | null>(null)
+  const [futuresResult, setFuturesResult] = useState<ScreenerResult | null>(null)
+  const [futuresRunError, setFuturesRunError] = useState<string | null>(null)
+  const [futuresHitCounts, setFuturesHitCounts] = useState<Record<string, number>>({})
   const equityAssetType: 'stock' | 'etf' = assetType === 'etf' ? 'etf' : 'stock'
   // 周期显示筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池和执行;
   // 执行按每个策略自己声明的 timeframes 路由 (日线走盘后缓存, 分钟走本地分钟K分区)
@@ -280,6 +287,30 @@ export function Screener() {
     () => assetType === 'futures' ? [] : (strategies.data?.presets ?? []).filter(s => s.asset_types.includes(equityAssetType)),
     [strategies.data, assetType, equityAssetType],
   )
+
+  const futuresPresets = useMemo(
+    () => (strategies.data?.presets ?? []).filter(s => s.asset_types.includes('futures')),
+    [strategies.data],
+  )
+
+  const futuresRun = useMutation({
+    mutationFn: ({ id, date }: { id: string; date?: string }) =>
+      api.strategyRun(id, undefined, date || undefined, undefined, 'futures', '1d'),
+    onSuccess: (data, vars) => {
+      setFuturesRunError(null)
+      setFuturesResult(data)
+      setFuturesHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
+    },
+    onError: (err: any) => {
+      setFuturesRunError(err?.message || '期货策略执行失败，请检查是否已同步期货数据')
+    },
+  })
+
+  const handleFuturesRun = (s: ScreenerStrategy) => {
+    setFuturesActiveStrategy(s.id)
+    setFuturesRunError(null)
+    futuresRun.mutate({ id: s.id, date: futuresDate || undefined })
+  }
 
   // 策略 ID → 名称映射
   const strategyIdToName = useMemo(() => {
@@ -958,13 +989,15 @@ export function Screener() {
         name: `策略监控 · ${strategyName}`,
         enabled: true,
         type: 'strategy',
-        asset_type: equityAssetType,
+        asset_type: assetType === 'futures' ? 'futures' : equityAssetType,
         scope: 'all',
         symbols: [],
         sector: null,
         strategy_id: strategyId,
         direction: 'entry',
-        notify_events: [...DEFAULT_STRATEGY_NOTIFY_EVENTS],
+        notify_events: assetType === 'futures'
+          ? ['entry_long', 'entry_short']
+          : [...DEFAULT_STRATEGY_NOTIFY_EVENTS],
         conditions: [],
         logic: 'or',
         cooldown_seconds: 3600,
@@ -1038,7 +1071,15 @@ export function Screener() {
               {(['stock', 'etf', 'futures'] as const).map(t => (
                 <button
                   key={t}
-                  onClick={() => { setAssetType(t); setActiveStrategy(null); setResult(null); setShowAll(false) }}
+                  onClick={() => {
+                    setAssetType(t)
+                    setActiveStrategy(null)
+                    setResult(null)
+                    setShowAll(false)
+                    setFuturesActiveStrategy(null)
+                    setFuturesResult(null)
+                    setFuturesRunError(null)
+                  }}
                   className={`h-full px-2.5 text-xs font-medium transition-colors
                     cursor-pointer ${assetType === t
                       ? 'bg-accent/10 text-accent'
@@ -1049,6 +1090,39 @@ export function Screener() {
                 </button>
               ))}
             </div>
+            {assetType === 'futures' && (
+              <div className="flex items-center gap-1.5">
+                {/* 期货二级子视图切换 (COPY-01): 策略筛选 | 行情列表 */}
+                <div className="flex items-center h-7 rounded-btn border border-border overflow-hidden">
+                  {([
+                    { key: 'strategy', label: '策略筛选' },
+                    { key: 'quotes', label: '行情列表' },
+                  ] as const).map(tab => (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setFuturesSubView(tab.key)}
+                      className={`h-full px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                        futuresSubView === tab.key
+                          ? 'bg-accent/10 text-accent'
+                          : 'text-muted hover:text-secondary hover:bg-elevated'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+                {futuresSubView === 'strategy' && (
+                  <input
+                    type="date"
+                    value={futuresDate}
+                    onChange={e => setFuturesDate(e.target.value)}
+                    title="指定期货策略回看日期（留空使用最新可用交易日）"
+                    className="h-7 px-2 rounded-btn border border-border bg-surface text-xs font-mono text-secondary focus:outline-none focus:border-accent/60"
+                  />
+                )}
+              </div>
+            )}
             {assetType !== 'futures' && (
             <>
             {/* 周期筛选: 全部 / 日线 / 分钟 — 只过滤卡片显示, 不影响池与执行路由 */}
@@ -1185,15 +1259,65 @@ export function Screener() {
       />
 
       {assetType === 'futures' ? (
-        <div className="px-8 py-4">
-          <FuturesQuotesPanel
-            mode="market"
-            onSelectContract={(sym, name, navList) => {
-              setPreviewSymbol(sym)
-              setPreviewName(name)
-              setPreviewNavList(navList)
-            }}
-          />
+        <div className="px-8 py-4 space-y-4">
+          {futuresSubView === 'quotes' ? (
+            <FuturesQuotesPanel
+              mode="market"
+              onSelectContract={(sym, name, navList) => {
+                setPreviewSymbol(sym)
+                setPreviewName(name)
+                setPreviewNavList(navList)
+              }}
+            />
+          ) : (
+            <>
+              <section className="space-y-2">
+                {strategies.isLoading && <div className="text-sm text-muted">加载期货策略中…</div>}
+                {!strategies.isLoading && futuresPresets.length === 0 && (
+                  <div className="rounded-panel border border-dashed border-border bg-surface/40 px-4 py-8 text-center text-sm text-muted">
+                    暂无期货策略（可在策略库中创建支持 futures 的策略）
+                  </div>
+                )}
+                {futuresPresets.length > 0 && (
+                  <div className={cardWrapCls(cardSize === 'hidden' ? 'normal' : cardSize)}>
+                    {futuresPresets.map(s => (
+                      <StrategyCard
+                        key={s.id}
+                        name={s.name}
+                        description={s.description}
+                        source={s.source}
+                        active={futuresActiveStrategy === s.id}
+                        count={futuresHitCounts[s.id]}
+                        loading={false}
+                        computing={futuresRun.isPending && futuresActiveStrategy === s.id}
+                        cardSize={cardSize === 'hidden' ? 'normal' : cardSize}
+                        onRun={() => handleFuturesRun(s)}
+                        disabled={futuresRun.isPending && futuresActiveStrategy === s.id}
+                        onSettings={() => setSettingsStrategyId(s.id)}
+                        monitored={strategyMonitorMap.has(`futures:${s.id}`)}
+                        onToggleMonitor={() => toggleStrategyMonitor(s.id, s.name)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+              <FuturesStrategyTable
+                result={futuresResult}
+                strategyName={futuresPresets.find(s => s.id === futuresActiveStrategy)?.name}
+                loading={futuresRun.isPending}
+                error={futuresRunError}
+                onRetry={() => {
+                  const s = futuresPresets.find(p => p.id === futuresActiveStrategy)
+                  if (s) handleFuturesRun(s)
+                }}
+                onSelectContract={(sym, name, navList) => {
+                  setPreviewSymbol(sym)
+                  setPreviewName(name ?? '')
+                  setPreviewNavList(navList ?? [])
+                }}
+              />
+            </>
+          )}
         </div>
       ) : (
       <div className="px-8 py-4 space-y-3">
@@ -1499,6 +1623,13 @@ export function Screener() {
         onSaved={(limit) => {
           if (settingsStrategyId) {
             setStrategyLimits(prev => ({ ...prev, [settingsStrategyId]: limit }))
+            if (assetType === 'futures') {
+              qc.invalidateQueries({ queryKey: [...QK.screenerStrategies('all'), 'all'] })
+              setFuturesActiveStrategy(settingsStrategyId)
+              setFuturesRunError(null)
+              futuresRun.mutate({ id: settingsStrategyId, date: futuresDate || undefined })
+              return
+            }
             // 按策略自身周期重跑: 日线用当前 asOf, 分钟实时单跑交后端取最新分区
             const tf = strategyMap.get(settingsStrategyId)?.timeframes?.includes('1m') ? '1m' as const : '1d' as const
             run.mutate({ id: settingsStrategyId, date: tf === '1m' ? '' : asOf, timeframe: tf })

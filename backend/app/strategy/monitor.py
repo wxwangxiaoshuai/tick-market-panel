@@ -57,6 +57,19 @@ _SIGNAL_CN: dict[str, str] = {
     "momentum_5d": "5日动量", "momentum_20d": "20日动量", "momentum_60d": "60日动量",
     "atr_14": "ATR14", "annual_vol_20d": "20日年化波动",
     "consecutive_limit_ups": "连板数", "consecutive_limit_downs": "跌停连板",
+    # 期货专属字段与涨跌停信号
+    "open_interest": "持仓量", "oi_change": "日增仓", "oi_change_pct": "持仓量变化率",
+    "pre_settlement": "昨结算价", "settlement_price": "结算价",
+    "signal_limit_up": "涨停预警", "signal_limit_down": "跌停预警",
+}
+
+FUTURES_DIRECTION_LABELS: dict[str, str] = {
+    "entry_long": "开多",
+    "exit_long": "平多",
+    "entry_short": "开空",
+    "exit_short": "平空",
+    "pool_entry": "进入策略结果",
+    "pool_exit": "移出策略结果",
 }
 
 
@@ -325,6 +338,7 @@ class MonitorRuleEngine:
 
     def __init__(self, alert_handler: Callable[[dict], None] | None = None):
         self._alert_handler = alert_handler
+        self._state_lock = threading.RLock()
         self._rules: dict[str, dict] = {}  # rule_id → rule
         # (rule_id, symbol, event_type) → 上次触发时间戳(秒)。用于 cooldown 去重。
         self._last_fire: dict[tuple[str, str, str], float] = {}
@@ -349,6 +363,14 @@ class MonitorRuleEngine:
         self._history_loader: Callable[[_dt.date, int], "pl.DataFrame"] | None = None
         # ETF 版历史窗口加载器 (asset_type=etf 的规则用)。为 None 时 ETF filter_history 策略跳过。
         self._history_loader_etf: Callable[[_dt.date, int], "pl.DataFrame"] | None = None
+        # 期货历史窗口加载器、维表加载器、换月表加载器与去重状态
+        self._history_loader_futures: Callable[..., Any] | None = None
+        self._futures_instruments_loader: Callable[[], "pl.DataFrame"] | None = None
+        self._futures_rollover_loader: Callable[[], "pl.DataFrame"] | None = None
+        self._futures_watchlist_loader: Callable[[str | None], set[str]] | None = None
+        self._futures_lifecycle_seen: dict[tuple[str, str, str], str] = {}
+        self._futures_lifecycle_eval_key: tuple[str, int] | None = None
+        self._futures_restored_td: str | None = None
         self._active_matrix_snapshots: dict[str, Any] = {}
         # 本轮 evaluate() 产出的策略结果: strategy_id → {rows, total, as_of}
         # 供策略页实时回显复用 (/api/screener/cached 端点直接读取, 避免重跑)。
@@ -391,13 +413,14 @@ class MonitorRuleEngine:
 
     def invalidate_strategy_state(self) -> None:
         """策略注册表变更后清除策略池、结果和矩阵快照。"""
-        self._strategy_pools.clear()
-        self._strategy_signal_state.clear()
-        self._strategy_signal_seen.clear()
-        self._latest_strategy_results = {}
-        self._building_strategy_results = {}
-        self._latest_strategy_result_ids.clear()
-        self._active_matrix_snapshots.clear()
+        with self._state_lock:
+            self._strategy_pools.clear()
+            self._strategy_signal_state.clear()
+            self._strategy_signal_seen.clear()
+            self._latest_strategy_results = {}
+            self._building_strategy_results = {}
+            self._latest_strategy_result_ids.clear()
+            self._active_matrix_snapshots.clear()
 
     def set_history_loader(self, fn) -> None:
         """注入历史窗口加载器, 用于声明 filter_history 的策略跑实时监控。
@@ -416,10 +439,59 @@ class MonitorRuleEngine:
         """
         self._history_loader_etf = fn
 
+    def set_history_loader_futures(self, fn) -> None:
+        """注入期货历史窗口加载器: (target_date, lookback_days, rollover_adjust) → (df, degraded) | df。"""
+        self._history_loader_futures = fn
+
+    def set_futures_instruments_loader(self, fn) -> None:
+        """注入期货维表加载器: () → futures_instruments DataFrame。"""
+        self._futures_instruments_loader = fn
+
+    def set_futures_rollover_loader(self, fn) -> None:
+        """注入期货换月表加载器: () → futures_rollover DataFrame。"""
+        self._futures_rollover_loader = fn
+
+    def set_futures_watchlist_loader(self, fn) -> None:
+        """注入期货自选合约加载器 (可选, 测试注入用): (group_id | None) → set[str]。"""
+        self._futures_watchlist_loader = fn
+
+    def restore_futures_dedup_state(self, data_dir, trading_date: _dt.date) -> int:
+        """重启恢复：从 AlertStore 加载当前 trading_date 已发出的期货去重键（BR-06, AC-08）。"""
+        from app.services import alert_store
+
+        td_iso = trading_date.isoformat()
+        restored = 0
+        try:
+            recent = alert_store.list_recent(data_dir, days=2)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("期货告警去重状态恢复失败: %s", exc)
+            return 0
+        with self._state_lock:
+            for ev in recent:
+                if ev.get("asset_type") != "futures" or ev.get("trading_date") != td_iso:
+                    continue
+                rule_id = str(ev.get("rule_id") or "")
+                symbol = str(ev.get("symbol") or "")
+                ev_type = str(ev.get("type") or "")
+                if not rule_id or not symbol or not ev_type:
+                    continue
+                if ev.get("source") == "strategy" and ev.get("strategy_id"):
+                    key = (rule_id, str(ev["strategy_id"]), "futures", ev_type, symbol)
+                    self._strategy_signal_seen[key] = td_iso
+                    restored += 1
+                elif ev.get("source") == "futures_lifecycle":
+                    self._futures_lifecycle_seen[(rule_id, symbol, ev_type)] = td_iso
+                    restored += 1
+            self._futures_restored_td = td_iso
+        return restored
+
     def _history_loader_for(self, rule: dict):
-        """按规则的 asset_type 选历史加载器。etf → ETF 加载器, 否则股票加载器。"""
-        if rule.get("asset_type") == "etf":
+        """按规则的 asset_type 选历史加载器。etf → ETF 加载器, futures → 期货加载器, 否则股票加载器。"""
+        at = rule.get("asset_type")
+        if at == "etf":
             return self._history_loader_etf
+        if at == "futures":
+            return self._history_loader_futures
         return self._history_loader
 
     def set_name_map(self, name_map: dict[str, str]) -> None:
@@ -601,35 +673,41 @@ class MonitorRuleEngine:
             for r in list(self._rules.values())
         )
 
-    def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
-                 reset_strategy_results: bool = True,
-                 rule_types: frozenset[str] | None = None) -> list[dict]:
+    def evaluate(
+        self,
+        df: pl.DataFrame,
+        asset_type: str = "stock",
+        reset_strategy_results: bool = True,
+        rule_types: frozenset[str] | None = None,
+        *,
+        trading_date: _dt.date | None = None,
+        mono_now: float | None = None,
+    ) -> list[dict]:
         """行情更新后评估规则。
 
-        按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照。
-        股票/ETF 分两轮评估时, 仅股票轮重置 _latest_strategy_results (它供股票策略页
-        /cached 回显; ETF 策略页走实时单跑, 不依赖它)。
-
-        Args:
-            df: 实时 enriched 数据 (含 signal_/csg_/指标列)
-            asset_type: 只评估该资产类型的规则 (默认 stock, 向后兼容)
-            reset_strategy_results: 是否重置策略结果缓存 (多轮评估时仅首轮 True)
-            rule_types: 只评估这些类型的规则 (None=全部)。集合竞价窗口内传
-                frozenset({"strategy"}), 避免价格类规则拿竞价指示价触发。
-        Returns:
-            触发的 AlertEvent dict 列表 (含 ts/rule_id/source/type/symbol/...)
+        按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照,
+        期货规则应传期货实时 enriched 快照与权威 trading_date。
         """
         if not self._rules or df.is_empty():
             return []
 
-        if self._data_dir is not None:
+        if self._data_dir is not None and asset_type != "futures":
             from app.services.daily_health import DailyIntegrityError, assert_usable
             try:
                 assert_usable(self._data_dir, asset_type)
             except DailyIntegrityError:
                 return []
 
+        effective_as_of = trading_date or cn_today()
+        if (
+            asset_type == "futures"
+            and self._data_dir is not None
+            and self._futures_restored_td != effective_as_of.isoformat()
+        ):
+            self.restore_futures_dedup_state(self._data_dir, effective_as_of)
+
         now = time.time()
+        cd_now = mono_now if mono_now is not None else (time.monotonic() if asset_type == "futures" else now)
         events: list[dict] = []
         # 原子化: reset 轮 (股票轮) 时先把本轮结果写到临时容器, 算完后一次性替换
         # _latest_strategy_results。这样 /cached 并发读取永远拿到完整结果,
@@ -682,7 +760,7 @@ class MonitorRuleEngine:
                 context = StrategyDataContext(
                     asset_type=asset_type,
                     timeframe="1d",
-                    as_of=cn_today(),
+                    as_of=effective_as_of,
                     current=df,
                     cache_key=f"monitor:{asset_type}",
                     data_generation=data_revision,
@@ -697,12 +775,12 @@ class MonitorRuleEngine:
                 except ValueError as exc:
                     if "requires history data" not in str(exc):
                         raise
-                    history = history_loader(cn_today(), history_bars)
+                    history = history_loader(effective_as_of, history_bars)
                     snapshot = self._strategy_engine.prepare_realtime_matrix(
                         StrategyDataContext(
                             asset_type=asset_type,
                             timeframe="1d",
-                            as_of=cn_today(),
+                            as_of=effective_as_of,
                             current=df,
                             history=history,
                             cache_key=f"monitor:{asset_type}",
@@ -724,18 +802,22 @@ class MonitorRuleEngine:
                 continue
             if rule_types is not None and rule.get("type", "signal") not in rule_types:
                 continue
-            if rule.get("type") in ("sector", "abnormal", "date"):
-                # 三者不走行情 DataFrame 评估, 各走 evaluate_sectors / evaluate_abnormal /
-                # evaluate_date_rules 专用路径
+            if rule.get("type") in ("sector", "abnormal", "date", "futures_lifecycle"):
+                # 四者不走行情 DataFrame 评估, 各走专用路径
                 continue
             try:
-                events.extend(self._evaluate_rule(df, rule, now))
+                events.extend(
+                    self._evaluate_rule(
+                        df, rule, now, cd_now=cd_now, effective_as_of=effective_as_of
+                    )
+                )
             except Exception as e:
                 logger.warning("规则评估失败 %s: %s", rule_id, e)
 
-        # 一次性提交本轮结果 (原子替换): /cached 读方要么拿到上一轮完整结果,
-        # 要么拿到本轮完整结果, 不会读到空中间态。
-        self._latest_strategy_results = self._building_strategy_results
+        # 仅在 reset 轮 (股票轮) 提交本轮完整策略结果 (原子替换)，
+        # 防止并发的期货/ETF 轮 (reset_strategy_results=False) 提前发布股票半成品结果 (P1-4)。
+        if reset_strategy_results:
+            self._latest_strategy_results = self._building_strategy_results
         self._active_matrix_snapshots.pop(asset_type, None)
 
         return events
@@ -1097,10 +1179,26 @@ class MonitorRuleEngine:
             f"接近度{closeness * 100:.0f}%, {state}"
         )
 
-    def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float) -> list[dict]:
+    def _evaluate_rule(
+        self,
+        df: pl.DataFrame,
+        rule: dict,
+        now: float,
+        *,
+        cd_now: float | None = None,
+        effective_as_of: _dt.date | None = None,
+    ) -> list[dict]:
         """评估单条规则,返回触发的 events。"""
+        as_of = effective_as_of or cn_today()
+        cooldown_clock = now if cd_now is None else cd_now
+        asset_type = rule.get("asset_type", "stock")
+
         # 1. 按 scope 过滤作用域
-        scoped = self._apply_scope(df, rule)
+        scoped = self._apply_scope(
+            df,
+            rule,
+            futures_watchlist_resolver=self._futures_watchlist_symbols,
+        )
         if scoped.is_empty():
             return []
 
@@ -1111,7 +1209,7 @@ class MonitorRuleEngine:
         rtype = rule.get("type", "signal")
         if rtype == "strategy":
             # 策略类型: 跑策略, 同时产出所选的信号和结果池变更事件
-            hit_rows = self._match_strategy(scoped, rule)
+            hit_rows = self._match_strategy(scoped, rule, effective_as_of=as_of)
         elif rtype == "ladder":
             # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message)
             return self._evaluate_ladder(scoped, rule, now)
@@ -1126,6 +1224,15 @@ class MonitorRuleEngine:
         if not hit_rows:
             return []
 
+        # 期货行元数据缓存 (用于 COPY-05 持仓/增仓与昨结缺失降级标注)
+        futures_row_map: dict[str, dict] = {}
+        if asset_type == "futures":
+            try:
+                for row in scoped.iter_rows(named=True):
+                    futures_row_map[str(row.get("symbol") or "")] = row
+            except Exception:
+                pass
+
         # 3. cooldown 去重 + 生成 events
         cooldown = rule.get("cooldown_seconds", 3600)
         severity = rule.get("severity", "info")
@@ -1137,10 +1244,13 @@ class MonitorRuleEngine:
             is_batch = sym == "_batch"
             key_symbol = f"_{ev_type}_batch" if is_batch else sym
             key = (rule["id"], key_symbol, ev_type)
-            last = self._last_fire.get(key)
-            if last is not None and (now - last) < cooldown:
-                continue  # 冷却期内, 跳过
-            self._last_fire[key] = now
+            with self._state_lock:
+                last = self._last_fire.get(key)
+                if last is not None and (cooldown_clock - last) < cooldown:
+                    continue  # 冷却期内, 跳过
+                self._last_fire[key] = cooldown_clock
+
+            fut_row = futures_row_map.get(sym, {}) if asset_type == "futures" and not is_batch else {}
 
             # 批量事件: name 存放预构建的消息文本
             if is_batch:
@@ -1153,9 +1263,10 @@ class MonitorRuleEngine:
                     pct=pct, price=price,
                     conditions=list(rule.get("conditions", [])) if rule.get("type") != "strategy" else None,
                     signals=hit_sigs,
+                    extra_row=fut_row or None,
                 )
 
-            ev = {
+            ev: dict[str, Any] = {
                 "ts": int(now * 1000),
                 "rule_id": rule["id"],
                 "rule_name": rule.get("name", ""),
@@ -1174,6 +1285,11 @@ class MonitorRuleEngine:
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if asset_type == "futures":
+                ev["asset_type"] = "futures"
+                ev["trading_date"] = as_of.isoformat()
+                if fut_row.get("_pre_settlement_degraded"):
+                    ev["pre_settlement_degraded"] = True
             events.append(ev)
             if self._alert_handler:
                 try:
@@ -1183,18 +1299,59 @@ class MonitorRuleEngine:
 
         return events
 
+    def _futures_watchlist_symbols(self, group_id: str | None) -> set[str]:
+        """解析期货自选合约集合：group_id 为空时返回全部期货自选，非空时返回该分组内期货自选。"""
+        if self._futures_watchlist_loader is not None:
+            return set(self._futures_watchlist_loader(group_id))
+        from app.futures.symbols import is_futures_symbol
+
+        if group_id:
+            members = _group_members_or_none({"id": "_futures_wl", "group_id": group_id})
+            if not members:
+                return set()
+            return {s for s in members if is_futures_symbol(s)}
+        try:
+            from app.services import watchlist as watchlist_service
+
+            items = watchlist_service.list_items()
+            return {
+                str(item["symbol"])
+                for item in items
+                if item.get("symbol") and is_futures_symbol(str(item["symbol"]))
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("期货自选列表读取失败: %s", exc)
+            return set()
+
     @staticmethod
-    def _apply_scope(df: pl.DataFrame, rule: dict) -> pl.DataFrame:
+    def _apply_scope(
+        df: pl.DataFrame,
+        rule: dict,
+        *,
+        futures_watchlist_resolver: Callable[[str | None], set[str]] | None = None,
+    ) -> pl.DataFrame:
         """按 scope 过滤 DataFrame。"""
         scope = rule.get("scope", "symbols")
         if scope == "all":
             return df
+        if scope == "all_main":
+            if "contract_type" in df.columns:
+                return df.filter(pl.col("contract_type").cast(pl.Utf8).str.to_lowercase() == "main")
+            return df.filter(pl.col("symbol").cast(pl.Utf8).str.contains(r"888\."))
         if scope == "symbols":
             syms = rule.get("symbols", [])
             if not syms:
                 return df.head(0)
             return df.filter(pl.col("symbol").is_in(syms))
         if scope == "watchlist_group":
+            if rule.get("asset_type") == "futures":
+                if futures_watchlist_resolver is not None:
+                    members = futures_watchlist_resolver(rule.get("group_id"))
+                else:
+                    members = set()
+                if not members:
+                    return df.head(0)
+                return df.filter(pl.col("symbol").is_in(list(members)))
             # 动态绑定自选分组: 每轮评估按分组当前成员过滤 (带版本号缓存)。
             # 分组已删除/暂时为空 → fail-closed 返回空, 绝不退化为全市场。
             members = _group_members_or_none(rule)
@@ -1212,7 +1369,11 @@ class MonitorRuleEngine:
         return df
 
     def _match_strategy(
-        self, df: pl.DataFrame, rule: dict,
+        self,
+        df: pl.DataFrame,
+        rule: dict,
+        *,
+        effective_as_of: _dt.date | None = None,
     ) -> list[tuple[str, str, Any, Any, Any, list[str]]]:
         """策略类型评估: 一次执行同时产出交易信号和结果池变更事件。
 
@@ -1250,11 +1411,17 @@ class MonitorRuleEngine:
         # 现接入 history_loader, 拼历史窗口 + 今日实时行情, 经 precomputed_history 喂给引擎。
         # loader 为 None (未装配) 时退回跳过, 保持旧行为, 不破坏无历史场景。
         from app.strategy.engine import StrategyDataContext
+
+        as_of = effective_as_of or cn_today()
+        live_df = df
+        if at == "futures" and "date" not in live_df.columns:
+            live_df = live_df.with_columns(pl.lit(as_of).cast(pl.Date).alias("date"))
+
         current_context = StrategyDataContext(
             asset_type=at,
             timeframe="1d",
-            as_of=cn_today(),
-            current=df,
+            as_of=as_of,
+            current=live_df,
         )
         if getattr(s, "execution_backend", "polars_expr") == "composite":
             # 叠加策略首版不支持实时监控: 各子策略需独立预热实时矩阵, 热路径成本为 N 倍,
@@ -1270,8 +1437,8 @@ class MonitorRuleEngine:
             current_context = StrategyDataContext(
                 asset_type=at,
                 timeframe="1d",
-                as_of=cn_today(),
-                current=df,
+                as_of=as_of,
+                current=live_df,
                 market=matrix,
             )
         required_history_bars = 1
@@ -1302,12 +1469,26 @@ class MonitorRuleEngine:
                              sid, rule.get("asset_type", "stock"))
                 return []
             try:
-                today = cn_today()
+                today = as_of
                 lookback = max(1, getattr(s, "lookback_days", 1), required_history_bars)
                 if backend == "matrix_native":
                     # 矩阵补窗口只为 overlay 偏移求值, 按回看深度取窗口即可
                     lookback = max(1, overlay_days + 1)
-                hist_df = history_loader(today, lookback)
+                rollover_adjust: str | None = None
+                degraded_syms: tuple[str, ...] = ()
+                if at == "futures":
+                    rollover_adjust = (
+                        overrides.get("rollover_adjust")
+                        or getattr(s, "rollover_adjust", "back_diff")
+                        or "back_diff"
+                    )
+                    loaded = history_loader(today, lookback, rollover_adjust)
+                    if isinstance(loaded, tuple):
+                        hist_df, degraded_syms = loaded[0], tuple(loaded[1] or ())
+                    else:
+                        hist_df = loaded
+                else:
+                    hist_df = history_loader(today, lookback)
                 if hist_df is None or hist_df.is_empty():
                     logger.debug("策略 %s 历史数据为空, 跳过本轮实时监控", sid)
                     return []
@@ -1322,11 +1503,13 @@ class MonitorRuleEngine:
                     asset_type=at,
                     timeframe="1d",
                     as_of=today,
-                    current=df,
+                    current=live_df,
                     market=current_context.market,
                     history=pl.concat(
-                        [hist_df, df], how="diagonal_relaxed"
+                        [hist_df, live_df], how="diagonal_relaxed"
                     ),
+                    rollover_adjust_applied=rollover_adjust,
+                    rollover_adjust_degraded_symbols=degraded_syms,
                 )
             except Exception as e:
                 logger.warning("策略 %s 加载历史窗口失败, 跳过: %s", sid, e)
@@ -1386,8 +1569,9 @@ class MonitorRuleEngine:
             eligible_symbols = {str(row["symbol"]) for row in result.rows}
 
         current_pool = eligible_symbols
-        prev_pool = self._strategy_pools.get(pool_key)
-        self._strategy_pools[pool_key] = current_pool
+        with self._state_lock:
+            prev_pool = self._strategy_pools.get(pool_key)
+            self._strategy_pools[pool_key] = current_pool
 
         notify_events = set(rule.get("notify_events") or ("pool_entry", "pool_exit"))
         sname = s.meta.get("name", "") or s.meta.get("id", sid)
@@ -1398,40 +1582,71 @@ class MonitorRuleEngine:
         except Exception:
             pass
 
-        entry_signal_hits = result.entry_signal_hits
-        if score_filter_enabled:
-            entry_signal_hits = [
-                hit for hit in entry_signal_hits
-                if str(hit.get("symbol", "")) in eligible_symbols
-            ]
-        changes: dict[str, set[str]] = {
-            "buy_signal": self._new_strategy_signals(
-                pool_key, "buy_signal", result.as_of, entry_signal_hits,
-            ),
-            "sell_signal": self._new_strategy_signals(
-                pool_key, "sell_signal", result.as_of, result.exit_signal_hits,
-            ),
-            "pool_entry": set() if prev_pool is None else current_pool - prev_pool,
-            "pool_exit": set() if prev_pool is None else prev_pool - current_pool,
-        }
+        if at == "futures":
+            el_hits = getattr(result, "entry_long_hits", []) or []
+            xl_hits = getattr(result, "exit_long_hits", []) or []
+            es_hits = getattr(result, "entry_short_hits", []) or []
+            xs_hits = getattr(result, "exit_short_hits", []) or []
+            if score_filter_enabled:
+                el_hits = [h for h in el_hits if str(h.get("symbol", "")) in eligible_symbols]
+                es_hits = [h for h in es_hits if str(h.get("symbol", "")) in eligible_symbols]
+            changes = {
+                "entry_long": self._new_futures_strategy_signals(pool_key, "entry_long", as_of, el_hits),
+                "exit_long": self._new_futures_strategy_signals(pool_key, "exit_long", as_of, xl_hits),
+                "entry_short": self._new_futures_strategy_signals(pool_key, "entry_short", as_of, es_hits),
+                "exit_short": self._new_futures_strategy_signals(pool_key, "exit_short", as_of, xs_hits),
+                "pool_entry": set() if prev_pool is None else current_pool - prev_pool,
+                "pool_exit": set() if prev_pool is None else prev_pool - current_pool,
+            }
+            signal_map = {
+                "entry_long": {str(h["symbol"]): list(h.get("signals") or []) for h in el_hits},
+                "exit_long": {str(h["symbol"]): list(h.get("signals") or []) for h in xl_hits},
+                "entry_short": {str(h["symbol"]): list(h.get("signals") or []) for h in es_hits},
+                "exit_short": {str(h["symbol"]): list(h.get("signals") or []) for h in xs_hits},
+            }
+            action_labels = {
+                "entry_long": "开多信号",
+                "exit_long": "平多信号",
+                "entry_short": "开空信号",
+                "exit_short": "平空信号",
+                "pool_entry": "进入策略结果",
+                "pool_exit": "移出策略结果",
+            }
+        else:
+            entry_signal_hits = result.entry_signal_hits
+            if score_filter_enabled:
+                entry_signal_hits = [
+                    hit for hit in entry_signal_hits
+                    if str(hit.get("symbol", "")) in eligible_symbols
+                ]
+            changes = {
+                "buy_signal": self._new_strategy_signals(
+                    pool_key, "buy_signal", result.as_of, entry_signal_hits,
+                ),
+                "sell_signal": self._new_strategy_signals(
+                    pool_key, "sell_signal", result.as_of, result.exit_signal_hits,
+                ),
+                "pool_entry": set() if prev_pool is None else current_pool - prev_pool,
+                "pool_exit": set() if prev_pool is None else prev_pool - current_pool,
+            }
+            signal_map = {
+                "buy_signal": {
+                    str(hit["symbol"]): list(hit.get("signals") or [])
+                    for hit in entry_signal_hits
+                },
+                "sell_signal": {
+                    str(hit["symbol"]): list(hit.get("signals") or [])
+                    for hit in result.exit_signal_hits
+                },
+            }
+            action_labels = {
+                "buy_signal": "买入信号",
+                "sell_signal": "卖出信号",
+                "pool_entry": "进入策略结果",
+                "pool_exit": "移出策略结果",
+            }
 
         results: list[tuple[str, str, Any, Any, Any, list[str]]] = []
-        signal_map = {
-            "buy_signal": {
-                str(hit["symbol"]): list(hit.get("signals") or [])
-                for hit in entry_signal_hits
-            },
-            "sell_signal": {
-                str(hit["symbol"]): list(hit.get("signals") or [])
-                for hit in result.exit_signal_hits
-            },
-        }
-        action_labels = {
-            "buy_signal": "买入信号",
-            "sell_signal": "卖出信号",
-            "pool_entry": "进入策略结果",
-            "pool_exit": "移出策略结果",
-        }
         for event_type, symbols in changes.items():
             if event_type not in notify_events or not symbols:
                 continue
@@ -1495,6 +1710,198 @@ class MonitorRuleEngine:
         for symbol in fresh:
             self._strategy_signal_seen[(*state_key, symbol)] = date_key
         return fresh
+
+    def _new_futures_strategy_signals(
+        self,
+        pool_key: tuple[str, str, str],
+        event_type: str,
+        trading_date: _dt.date,
+        hits: list[dict],
+    ) -> set[str]:
+        """期货四向策略信号去重（P1-2）：以 trading_date + _strategy_signal_seen 为权威判据。
+
+        - 不吞首轮新信号（满足 AC-05）；
+        - 同一 trading_date 内已发过或重启恢复预填的键直接抑制（满足 AC-08）；
+        - 跨新 trading_date 自动重置。
+        """
+        rule_id, strategy_id, asset_type = pool_key
+        td_iso = trading_date.isoformat()
+        fresh: set[str] = set()
+        with self._state_lock:
+            for hit in hits:
+                sym = str(hit.get("symbol") or "")
+                if not sym:
+                    continue
+                seen_key = (rule_id, strategy_id, asset_type, event_type, sym)
+                if self._strategy_signal_seen.get(seen_key) == td_iso:
+                    continue
+                self._strategy_signal_seen[seen_key] = td_iso
+                fresh.add(sym)
+        return fresh
+
+    def evaluate_futures_lifecycle(
+        self,
+        trading_date: _dt.date,
+        *,
+        now: float | None = None,
+    ) -> list[dict]:
+        """评估期货合约临近到期与主力换月提醒（BR-05, AC-07）。"""
+        td_iso = trading_date.isoformat()
+        if self._data_dir is not None and self._futures_restored_td != td_iso:
+            self.restore_futures_dedup_state(self._data_dir, trading_date)
+
+        eval_key = (td_iso, self._rules_version)
+        if self._futures_lifecycle_eval_key == eval_key:
+            return []
+
+        rules = [
+            r for r in list(self._rules.values())
+            if r.get("enabled", True)
+            and r.get("asset_type") == "futures"
+            and r.get("type") == "futures_lifecycle"
+        ]
+        if not rules:
+            self._futures_lifecycle_eval_key = eval_key
+            return []
+
+        inst_df = (
+            self._futures_instruments_loader()
+            if self._futures_instruments_loader is not None
+            else pl.DataFrame()
+        )
+        roll_df = (
+            self._futures_rollover_loader()
+            if self._futures_rollover_loader is not None
+            else pl.DataFrame()
+        )
+        ts_now = time.time() if now is None else now
+        events: list[dict] = []
+
+        for rule in rules:
+            try:
+                scope_syms = self._resolve_futures_lifecycle_scope(rule, inst_df)
+                if not scope_syms:
+                    continue
+                # 1. 临近到期提醒 (COPY-06)
+                if rule.get("notify_expire", True) and not inst_df.is_empty():
+                    lead_days = int(rule.get("expire_lead_days", 10))
+                    sub_inst = inst_df.filter(pl.col("symbol").is_in(list(scope_syms)))
+                    for row in sub_inst.iter_rows(named=True):
+                        exp = row.get("expire_date")
+                        if isinstance(exp, str) and exp:
+                            try:
+                                exp = _dt.date.fromisoformat(exp)
+                            except ValueError:
+                                continue
+                        if not isinstance(exp, _dt.date):
+                            continue
+                        remain = (exp - trading_date).days
+                        if not (0 <= remain <= lead_days):
+                            continue
+                        sym = str(row["symbol"])
+                        seen_key = (rule["id"], sym, "futures_expire")
+                        with self._state_lock:
+                            if self._futures_lifecycle_seen.get(seen_key) == td_iso:
+                                continue
+                            self._futures_lifecycle_seen[seen_key] = td_iso
+                        msg = (
+                            f"合约临近到期（剩余 {remain} 天，到期日 {exp.isoformat()}），"
+                            "请留意移仓或平仓风险"
+                        )
+                        ev = self._build_futures_lifecycle_event(
+                            rule, "futures_expire", sym, row.get("name"), msg, td_iso, ts_now
+                        )
+                        events.append(ev)
+                        if self._alert_handler:
+                            try:
+                                self._alert_handler(ev)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("alert handler failed: %s", exc)
+                # 2. 主力换月提醒 (COPY-07)
+                if rule.get("notify_rollover", True) and not roll_df.is_empty():
+                    today_rolls = roll_df.filter(pl.col("trade_date") == trading_date)
+                    for row in today_rolls.iter_rows(named=True):
+                        main_sym = str(row.get("main_symbol") or "")
+                        from_sym = str(row.get("from_symbol") or "")
+                        to_sym = str(row.get("to_symbol") or "")
+                        if not (
+                            main_sym in scope_syms
+                            or from_sym in scope_syms
+                            or to_sym in scope_syms
+                        ):
+                            continue
+                        seen_key = (rule["id"], main_sym, "futures_rollover")
+                        with self._state_lock:
+                            if self._futures_lifecycle_seen.get(seen_key) == td_iso:
+                                continue
+                            self._futures_lifecycle_seen[seen_key] = td_iso
+                        msg = f"主力合约已由 {from_sym} 切换至 {to_sym}（交易日 {td_iso}）"
+                        ev = self._build_futures_lifecycle_event(
+                            rule,
+                            "futures_rollover",
+                            main_sym,
+                            self._name_map.get(main_sym) or main_sym,
+                            msg,
+                            td_iso,
+                            ts_now,
+                        )
+                        events.append(ev)
+                        if self._alert_handler:
+                            try:
+                                self._alert_handler(ev)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("alert handler failed: %s", exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("期货生命周期规则评估失败 %s: %s", rule.get("id"), exc)
+
+        self._futures_lifecycle_eval_key = eval_key
+        return events
+
+    def _resolve_futures_lifecycle_scope(self, rule: dict, inst_df: pl.DataFrame) -> set[str]:
+        scope = rule.get("scope", "watchlist_group")
+        if scope == "symbols":
+            return {str(s) for s in rule.get("symbols", []) if s}
+        if scope == "watchlist_group":
+            return self._futures_watchlist_symbols(rule.get("group_id"))
+        if scope == "all_main":
+            if inst_df.is_empty():
+                return set()
+            if "contract_type" in inst_df.columns:
+                sub = inst_df.filter(pl.col("contract_type").cast(pl.Utf8).str.to_lowercase() == "main")
+            else:
+                sub = inst_df.filter(pl.col("symbol").cast(pl.Utf8).str.contains(r"888\."))
+            return set(sub["symbol"].cast(pl.Utf8).unique().to_list())
+        return set()
+
+    @staticmethod
+    def _build_futures_lifecycle_event(
+        rule: dict,
+        ev_type: str,
+        symbol: str,
+        name: Any,
+        message: str,
+        td_iso: str,
+        ts_now: float,
+    ) -> dict:
+        return {
+            "ts": int(ts_now * 1000),
+            "rule_id": rule["id"],
+            "rule_name": rule.get("name", ""),
+            "strategy_id": None,
+            "source": "futures_lifecycle",
+            "type": ev_type,
+            "symbol": symbol,
+            "name": name or symbol,
+            "message": message,
+            "price": None,
+            "change_pct": None,
+            "signals": [],
+            "severity": rule.get("severity", "warn"),
+            "conditions": [],
+            "logic": "and",
+            "asset_type": "futures",
+            "trading_date": td_iso,
+        }
 
     @staticmethod
     def _match_conditions(
@@ -1736,13 +2143,15 @@ class MonitorRuleEngine:
     def _default_message(self, rule: dict, ev_type: str = "", sym: str = "",
                           name: str = "", pct: Any = None, price: Any = None,
                           conditions: list[dict] | None = None,
-                          signals: list[str] | None = None) -> str:
+                          signals: list[str] | None = None,
+                          extra_row: dict | None = None) -> str:
         """生成默认 message。
 
-        - strategy: 按变更方向生成 (进入/移出 + 涨跌幅)
-        - signal/price/market: 命中信号 (signals 非空时) 或条件摘要 + 现价 + 涨跌幅
+        - strategy: 按变更方向生成 (进入/移出 + 涨跌幅; 期货按 COPY-04 四向中文模板)
+        - signal/price/market: 命中信号或条件摘要 + 现价 + 涨跌幅 (期货按 COPY-05 模板)
         """
         rtype = rule.get("type", "signal")
+        is_futures = rule.get("asset_type") == "futures"
         if rtype == "strategy":
             # 从 StrategyEngine 取策略名; 失败则退化为 rule_name 里截取的部分
             sname = ""
@@ -1756,6 +2165,19 @@ class MonitorRuleEngine:
             if not sname:
                 rn = rule.get("name", "")
                 sname = rn.split(" · ", 1)[1] if " · " in rn else (rn or "策略")
+
+            if is_futures and ev_type in FUTURES_DIRECTION_LABELS:
+                dir_label = FUTURES_DIRECTION_LABELS[ev_type]
+                if ev_type in ("entry_long", "exit_long", "entry_short", "exit_short"):
+                    parts = [f"策略「{sname}」触发{dir_label}信号"]
+                else:
+                    parts = [f"策略「{sname}」{dir_label}"]
+                if price is not None and isinstance(price, (int, float)) and math.isfinite(price):
+                    parts.append(f"现价 {price:.2f}".rstrip("0").rstrip("."))
+                if pct is not None and isinstance(pct, (int, float)) and math.isfinite(pct):
+                    sign = "+" if pct >= 0 else ""
+                    parts.append(f"{sign}{pct * 100:.2f}%")
+                return " · ".join(parts)
 
             action = {
                 "buy_signal": "买入信号",
@@ -1772,6 +2194,32 @@ class MonitorRuleEngine:
                     pct_text = f" {sign}{pct * 100:.1f}%"
                 return f"策略「{sname}」{action} {name}{pct_text}"
             return f"策略「{sname}」事件"
+
+        if is_futures:
+            # COPY-05: {event_label} · 现价 {price} · 涨跌幅 {change_pct} · 持仓 {oi}手（增仓 {oi_change}手）
+            if signals:
+                event_label = "、".join(self._signal_label(s) for s in signals)
+            else:
+                event_label = self._format_conditions_text(rule, conditions, resolver=self._signal_label) or "期货监控触发"
+            parts = [event_label]
+            if price is not None and isinstance(price, (int, float)) and math.isfinite(price):
+                parts.append(f"现价 {price:.2f}".rstrip("0").rstrip("."))
+            if pct is not None and isinstance(pct, (int, float)) and math.isfinite(pct):
+                sign = "+" if pct >= 0 else ""
+                parts.append(f"涨跌幅 {sign}{pct * 100:.2f}%")
+            row = extra_row or {}
+            oi = row.get("open_interest")
+            oi_chg = row.get("oi_change")
+            if oi is not None and isinstance(oi, (int, float)) and math.isfinite(oi):
+                if oi_chg is not None and isinstance(oi_chg, (int, float)) and math.isfinite(oi_chg):
+                    chg_sign = "+" if oi_chg >= 0 else ""
+                    parts.append(f"持仓 {round(oi)}手（增仓 {chg_sign}{round(oi_chg)}手）")
+                else:
+                    parts.append(f"持仓 {round(oi)}手")
+            msg = " · ".join(parts)
+            if row.get("_pre_settlement_degraded"):
+                msg += "（昨结缺失，按昨收参考）"
+            return msg
 
         # signal / price / market: 命中信号 + 现价 + 涨跌幅
         # 有实际命中信号 (op=truth 且为真的子集) 时以命中信号开头 — 全量规则

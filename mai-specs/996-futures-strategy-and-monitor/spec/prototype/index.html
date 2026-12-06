@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>996 期货多空策略引擎与盘中监控告警 — 静态原型</title>
+  <link rel="stylesheet" href="../../../_ui/base.css" />
+  <style>
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 18px 28px 92px; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 28px; border-bottom: 1px solid hsl(var(--border)); background: hsl(var(--surface)); }
+    .topbar h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .topbar p { margin: 2px 0 0; font-size: 12px; color: hsl(var(--fg-secondary)); }
+    .seg { display: inline-flex; border: 1px solid hsl(var(--border)); border-radius: 7px; overflow: hidden; background: hsl(var(--base)); }
+    .seg button { border: 0; background: transparent; color: hsl(var(--fg-secondary)); padding: 5px 12px; font-size: 12px; cursor: pointer; }
+    .seg button.active { background: hsl(var(--accent) / 0.16); color: hsl(var(--accent)); font-weight: 600; }
+    .seg button + button { border-left: 1px solid hsl(var(--border)); }
+    .card { background: hsl(var(--surface)); border: 1px solid hsl(var(--border)); border-radius: 10px; padding: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .grid-2 { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 16px; align-items: start; }
+    @media (max-width: 980px) { .grid-3, .grid-2 { grid-template-columns: 1fr; } }
+    .strat-card { background: hsl(var(--surface)); border: 1px solid hsl(var(--border)); border-radius: 10px; padding: 14px; cursor: pointer; transition: border-color .15s; }
+    .strat-card.selected { border-color: hsl(var(--accent)); box-shadow: 0 0 0 1px hsl(var(--accent) / 0.35); }
+    .strat-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .strat-desc { font-size: 12px; color: hsl(var(--fg-secondary)); margin: 6px 0 10px; }
+    .strat-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: hsl(var(--fg-muted)); }
+    .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid hsl(var(--border)); color: hsl(var(--fg-secondary)); background: hsl(var(--elevated)); }
+    .pill.long { color: hsl(var(--bull)); border-color: hsl(var(--bull) / 0.35); background: hsl(var(--bull) / 0.12); font-weight: 600; }
+    .pill.short { color: hsl(var(--bear)); border-color: hsl(var(--bear) / 0.35); background: hsl(var(--bear) / 0.12); font-weight: 600; }
+    .pill.accent { color: hsl(var(--accent)); border-color: hsl(var(--accent) / 0.35); background: hsl(var(--accent) / 0.12); }
+    .pill.warn { color: hsl(var(--warning)); border-color: hsl(var(--warning) / 0.35); background: hsl(var(--warning) / 0.12); }
+    .banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: 8px; font-size: 12px; margin-bottom: 12px; border: 1px solid hsl(var(--warning) / 0.4); background: hsl(var(--warning) / 0.1); color: hsl(var(--warning)); }
+    .banner.danger { border-color: hsl(var(--danger) / 0.4); background: hsl(var(--danger) / 0.1); color: hsl(var(--danger)); }
+    .btn { height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid hsl(var(--border)); background: hsl(var(--elevated)); color: hsl(var(--fg-primary)); font-size: 12px; cursor: pointer; }
+    .btn.primary { background: hsl(var(--accent)); border-color: hsl(var(--accent)); color: #fff; font-weight: 500; }
+    .btn.ghost { background: transparent; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .table-wrap { overflow-x: auto; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--surface)); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid hsl(var(--border)); white-space: nowrap; }
+    th { font-weight: 600; color: hsl(var(--fg-secondary)); background: hsl(var(--elevated)); }
+    tr:last-child td { border-bottom: 0; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .bull { color: hsl(var(--bull)); }
+    .bear { color: hsl(var(--bear)); }
+    .muted { color: hsl(var(--fg-muted)); }
+    .sec { color: hsl(var(--fg-secondary)); }
+    .filter-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 10px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid hsl(var(--border)); background: hsl(var(--surface)); color: hsl(var(--fg-secondary)); cursor: pointer; }
+    .chip.active { border-color: hsl(var(--accent)); color: hsl(var(--accent)); background: hsl(var(--accent) / 0.12); font-weight: 600; }
+    .form-grid { display: grid; grid-template-columns: 120px 1fr; gap: 10px 14px; align-items: center; }
+    .form-label { text-align: right; font-size: 12px; color: hsl(var(--fg-secondary)); }
+    .input { height: 30px; padding: 0 10px; border-radius: 6px; border: 1px solid hsl(var(--border)); background: hsl(var(--base)); color: hsl(var(--fg-primary)); font-size: 12px; }
+    .input.err { border-color: hsl(var(--danger)); }
+    .err-text { font-size: 11px; color: hsl(var(--danger)); margin-top: 4px; }
+    .check-row { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 12px; }
+    .check-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+    .alert-item { display: flex; gap: 12px; padding: 12px 14px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--surface)); margin-bottom: 10px; }
+    .alert-bar { width: 3px; border-radius: 3px; flex-shrink: 0; background: hsl(var(--accent)); }
+    .alert-bar.warn { background: hsl(var(--warning)); }
+    .alert-bar.danger { background: hsl(var(--danger)); }
+    .empty-box { padding: 42px 20px; text-align: center; color: hsl(var(--fg-secondary)); }
+    .view { display: none; }
+    .view.active { display: block; }
+    .proto-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 20px; background: hsl(var(--surface)); border-top: 1px solid hsl(var(--border)); font-size: 12px; }
+    .proto-tag { padding: 2px 8px; border-radius: 4px; background: hsl(var(--accent) / 0.16); color: hsl(var(--accent)); font-weight: 600; }
+    .proto-btn { padding: 4px 10px; border-radius: 6px; border: 1px solid hsl(var(--border)); background: hsl(var(--elevated)); color: hsl(var(--fg-secondary)); cursor: pointer; font-size: 12px; }
+    .proto-btn.active { border-color: hsl(var(--accent)); color: hsl(var(--accent)); background: hsl(var(--accent) / 0.12); font-weight: 600; }
+    .spacer { flex: 1; }
+  </style>
+</head>
+<body>
+  <!-- 顶部页头 -->
+  <header class="topbar">
+    <div>
+      <h1 id="pageTitle">策略筛选</h1>
+      <p id="pageSub">期货多空策略引擎与盘中监控告警（996 原型预览）</p>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div class="seg" aria-label="资产类型">
+        <button type="button">股票</button>
+        <button type="button">ETF</button>
+        <button type="button" class="active">期货</button>
+      </div>
+      <div class="seg" id="subModeSeg" aria-label="期货子视图">
+        <button type="button" class="active" data-sub="strategy">策略筛选</button>
+        <button type="button" data-sub="quotes">行情列表</button>
+      </div>
+      <button type="button" class="btn" id="themeToggle">切换亮/暗色</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- 视图 1：策略筛选页（期货双子视图） -->
+    <section id="view-screener" class="view active">
+      <div id="sub-strategy">
+        <div class="grid-3">
+          <div class="strat-card selected">
+            <div class="strat-title">
+              <span>双均线多空趋势突破</span>
+              <span class="pill accent">多空</span>
+            </div>
+            <div class="strat-desc">基于 888 主连复权序列计算 MA10/MA30 金叉开多、死叉开空，配合成交量与持仓量确认。</div>
+            <div class="strat-meta">
+              <span class="pill">主力 888</span>
+              <span class="pill">价差复权</span>
+              <span class="pill">持仓 ≥ 20,000手</span>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:12px;">
+              <button type="button" class="btn primary">运行策略</button>
+              <button type="button" class="btn" onclick="switchView('settings')">策略设置</button>
+              <button type="button" class="btn ghost" onclick="switchView('monitor')">创建监控</button>
+            </div>
+          </div>
+
+          <div class="strat-card">
+            <div class="strat-title">
+              <span>唐奇安通道多空突破</span>
+              <span class="pill accent">多空</span>
+            </div>
+            <div class="strat-desc">20 日高点突破开多、20 日低点跌破开空，10 日反向通道平仓离场。</div>
+            <div class="strat-meta">
+              <span class="pill">全交易所</span>
+              <span class="pill">价差复权</span>
+              <span class="pill">成交 ≥ 10,000手</span>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:12px;">
+              <button type="button" class="btn">运行策略</button>
+              <button type="button" class="btn" onclick="switchView('settings')">策略设置</button>
+            </div>
+          </div>
+
+          <div class="strat-card">
+            <div class="strat-title">
+              <span>增仓放量动量追踪</span>
+              <span class="pill accent">多空</span>
+            </div>
+            <div class="strat-desc">持仓量日增仓超过 5% 且顺势突破前日结算价区间触发方向信号。</div>
+            <div class="strat-meta">
+              <span class="pill">主力 + 交割</span>
+              <span class="pill">距到期 ≥ 10天</span>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:12px;">
+              <button type="button" class="btn">运行策略</button>
+              <button type="button" class="btn" onclick="switchView('settings')">策略设置</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="filter-row">
+          <div class="chips" id="dirFilter">
+            <button type="button" class="chip active" data-dir="all">全部 (4)</button>
+            <button type="button" class="chip" data-dir="entry_long">开多 (2)</button>
+            <button type="button" class="chip" data-dir="entry_short">开空 (1)</button>
+            <button type="button" class="chip" data-dir="exit_long">平多 (1)</button>
+            <button type="button" class="chip" data-dir="exit_short">平空 (0)</button>
+          </div>
+          <div class="sec" style="font-size:12px;">交易日 <span class="mono">2026-12-07</span> · 复权口径：价差复权 · 耗时 <span class="mono">28ms</span></div>
+        </div>
+
+        <!-- 复权降级提示条（状态切换可见） -->
+        <div id="degradeBanner" class="banner" style="display:none;">
+          <span>2 个主连合约缺少换月记录，已自动按不复权计算信号。</span>
+          <button type="button" class="btn">查看数据管理</button>
+        </div>
+
+        <!-- 结果表 -->
+        <div id="resultTableWrap" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>方向</th>
+                <th>合约代码</th>
+                <th>合约名称</th>
+                <th>交易所</th>
+                <th class="num">最新价</th>
+                <th class="num">昨结涨跌幅</th>
+                <th class="num">成交量(手)</th>
+                <th class="num">持仓量(手)</th>
+                <th class="num">日增仓(手)</th>
+                <th class="num">距到期</th>
+                <th class="num">评分</th>
+              </tr>
+            </thead>
+            <tbody id="resultBody">
+              <tr data-dir="entry_long">
+                <td><span class="pill long">开多</span></td>
+                <td class="mono">AU888.SHFE</td>
+                <td>沪金主连</td>
+                <td>上期所</td>
+                <td class="num bull">628.40</td>
+                <td class="num bull">+1.82%</td>
+                <td class="num">186,420</td>
+                <td class="num">214,300</td>
+                <td class="num bull">+12,450</td>
+                <td class="num muted">—</td>
+                <td class="num">88.5</td>
+              </tr>
+              <tr data-dir="entry_long">
+                <td><span class="pill long">开多</span></td>
+                <td class="mono">CU888.SHFE</td>
+                <td>沪铜主连</td>
+                <td>上期所</td>
+                <td class="num bull">78,920</td>
+                <td class="num bull">+1.45%</td>
+                <td class="num">102,880</td>
+                <td class="num">168,900</td>
+                <td class="num bull">+8,320</td>
+                <td class="num muted">—</td>
+                <td class="num">82.0</td>
+              </tr>
+              <tr data-dir="entry_short">
+                <td><span class="pill short">开空</span></td>
+                <td class="mono">RB888.SHFE</td>
+                <td>螺纹钢主连</td>
+                <td>上期所</td>
+                <td class="num bear">3,285</td>
+                <td class="num bear">-2.15%</td>
+                <td class="num">1,452,300</td>
+                <td class="num">1,984,600</td>
+                <td class="num bull">+43,120</td>
+                <td class="num muted">—</td>
+                <td class="num">86.2</td>
+              </tr>
+              <tr data-dir="exit_long">
+                <td><span class="pill short">平多</span></td>
+                <td class="mono">MA2701.CZCE</td>
+                <td>甲醇2701</td>
+                <td>郑商所</td>
+                <td class="num bear">2,412</td>
+                <td class="num bear">-1.18%</td>
+                <td class="num">312,050</td>
+                <td class="num">428,100</td>
+                <td class="num bear">-18,600</td>
+                <td class="num">39天</td>
+                <td class="num">74.0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- 空态 -->
+        <div id="emptyResult" class="card empty-box" style="display:none;">
+          <div style="font-size:14px;font-weight:600;color:hsl(var(--fg-primary));margin-bottom:6px;">当前条件无命中合约</div>
+          <div style="margin-bottom:14px;">可放宽期货基础过滤（成交量、持仓量或交易所范围），或切换其他交易日重新运行。</div>
+          <button type="button" class="btn primary" onclick="switchView('settings')">调整过滤条件</button>
+        </div>
+      </div>
+
+      <!-- 二级子视图：行情列表（复用 F3） -->
+      <div id="sub-quotes" style="display:none;">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong>全市场期货行情列表（复用 F3 FuturesQuotesPanel）</strong>
+            <span class="pill accent">夜盘交易中 · 22:18</span>
+          </div>
+          <div class="sec">保留 F3 完整期货行情报价、交易所筛选、自选加入与点击查看夜盘分时/K线能力。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 视图 2：期货策略设置弹窗 -->
+    <section id="view-settings" class="view">
+      <div class="card" style="max-width:780px;margin:0 auto;">
+        <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:12px;border-bottom:1px solid hsl(var(--border));margin-bottom:16px;">
+          <div>
+            <strong style="font-size:15px;">策略设置 — 双均线多空趋势突破（期货）</strong>
+            <div class="muted" style="font-size:11px;margin-top:2px;">已自动隔离 A 股专属过滤项（ST、板块、市值、换手率）</div>
+          </div>
+          <button type="button" class="btn ghost" onclick="switchView('screener')">返回筛选页</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-label">交易所范围</div>
+          <div class="check-row">
+            <label><input type="checkbox" checked /> 上期所 SHFE</label>
+            <label><input type="checkbox" checked /> 大商所 DCE</label>
+            <label><input type="checkbox" checked /> 郑商所 CZCE</label>
+            <label><input type="checkbox" checked /> 能源中心 INE</label>
+            <label><input type="checkbox" checked /> 广期所 GFEX</label>
+            <label><input type="checkbox" checked /> 中金所 CFFEX</label>
+          </div>
+
+          <div class="form-label">合约类型</div>
+          <div class="check-row">
+            <label><input type="checkbox" checked /> 主力连续（888）</label>
+            <label><input type="checkbox" /> 品种指数（999）</label>
+            <label><input type="checkbox" /> 具体交割合约</label>
+          </div>
+
+          <div class="form-label">成交量（手）</div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input class="input mono" style="width:110px;" value="10000" />
+            <span class="muted">~</span>
+            <input class="input mono" style="width:110px;" placeholder="不限" />
+            <span class="muted">手</span>
+          </div>
+
+          <div class="form-label">持仓量（手）</div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input class="input mono" style="width:110px;" value="20000" />
+            <span class="muted">~</span>
+            <input class="input mono" style="width:110px;" placeholder="不限" />
+            <span class="muted">手</span>
+          </div>
+
+          <div class="form-label">距到期最少天数</div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input class="input mono" style="width:110px;" value="10" />
+            <span class="muted">天（仅对具体交割合约生效，888/999 连续合约自动放行）</span>
+          </div>
+
+          <div class="form-label">主连复权口径</div>
+          <div>
+            <div class="seg">
+              <button type="button" class="active">价差复权（默认）</button>
+              <button type="button">比率复权</button>
+              <button type="button">不复权</button>
+            </div>
+            <div class="muted" style="font-size:11px;margin-top:4px;">仅用于 888 主连信号计算；缺失换月记录时自动降级为不复权并提示。</div>
+          </div>
+
+          <div class="form-label">多空信号配置</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="card" style="padding:10px;"><span class="pill long">开多信号</span> <span class="sec" style="margin-left:6px;">signal_entry_long</span></div>
+            <div class="card" style="padding:10px;"><span class="pill short">平多信号</span> <span class="sec" style="margin-left:6px;">signal_exit_long</span></div>
+            <div class="card" style="padding:10px;"><span class="pill short">开空信号</span> <span class="sec" style="margin-left:6px;">signal_entry_short</span></div>
+            <div class="card" style="padding:10px;"><span class="pill long">平空信号</span> <span class="sec" style="margin-left:6px;">signal_exit_short</span></div>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px;padding-top:12px;border-top:1px solid hsl(var(--border));">
+          <button type="button" class="btn">恢复默认</button>
+          <button type="button" class="btn primary" onclick="switchView('screener')">保存设置</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 视图 3：监控中心与期货规则编辑器 -->
+    <section id="view-monitor" class="view">
+      <div class="grid-2">
+        <!-- 左：期货规则编辑器 -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <strong style="font-size:14px;">新建监控规则</strong>
+            <div class="seg">
+              <button type="button">股票</button>
+              <button type="button">ETF</button>
+              <button type="button">指数</button>
+              <button type="button" class="active">期货</button>
+            </div>
+          </div>
+
+          <div id="realtimeOffBanner" class="banner" style="display:none;">
+            <span>当前未开启期货实时行情，规则将在开启后生效</span>
+            <button type="button" class="btn">去开启</button>
+          </div>
+
+          <div class="chips" id="ruleTypeTabs" style="margin-bottom:14px;">
+            <button type="button" class="chip active" data-rtype="strategy">多空策略监控</button>
+            <button type="button" class="chip" data-rtype="oi">涨跌停与持仓异动</button>
+            <button type="button" class="chip" data-rtype="lifecycle">到期与换月提醒</button>
+          </div>
+
+          <!-- 规则子表单：多空策略 -->
+          <div id="rf-strategy" class="form-grid">
+            <div class="form-label">规则名称</div>
+            <input class="input" value="螺纹/沪金双均线夜盘多空监控" />
+
+            <div class="form-label">关联策略</div>
+            <select class="input"><option>双均线多空趋势突破（期货）</option><option>唐奇安通道多空突破（期货）</option></select>
+
+            <div class="form-label">通知事件</div>
+            <div class="check-row">
+              <label><input type="checkbox" checked /> 开多信号</label>
+              <label><input type="checkbox" /> 平多信号</label>
+              <label><input type="checkbox" checked /> 开空信号</label>
+              <label><input type="checkbox" /> 平空信号</label>
+            </div>
+
+            <div class="form-label">冷却时间</div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <input class="input mono" style="width:90px;" value="3600" />
+              <span class="muted">秒（每日去重按期货交易日 trading_date 归属）</span>
+            </div>
+
+            <div class="form-label">通知渠道</div>
+            <div class="check-row">
+              <label><input type="checkbox" checked /> 系统告警中心</label>
+              <label><input type="checkbox" checked /> 飞书机器人</label>
+              <label><input type="checkbox" /> 企业微信</label>
+            </div>
+          </div>
+
+          <!-- 规则子表单：涨跌停与持仓异动 -->
+          <div id="rf-oi" class="form-grid" style="display:none;">
+            <div class="form-label">规则名称</div>
+            <input class="input" value="期货自选涨跌停与大幅增仓预警" />
+
+            <div class="form-label">监控范围</div>
+            <select class="input"><option>期货自选合约</option><option>指定合约</option><option>全部主力合约</option></select>
+
+            <div class="form-label">触发条件（任一）</div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <div class="pill">涨跌停状态（昨结算价基准）：触及涨停或跌停</div>
+              <div class="pill">持仓量日增仓 ≥ 10,000 手 或 增仓比例 ≥ 5%</div>
+            </div>
+          </div>
+
+          <!-- 规则子表单：到期与换月提醒 -->
+          <div id="rf-lifecycle" class="form-grid" style="display:none;">
+            <div class="form-label">规则名称</div>
+            <input class="input" value="期货自选合约到期与换月提醒" />
+
+            <div class="form-label">监控范围</div>
+            <select class="input"><option>期货自选合约</option><option>指定合约</option><option>全部主力合约</option></select>
+
+            <div class="form-label">提醒类型</div>
+            <div class="check-row">
+              <label><input type="checkbox" checked /> 临近到期提醒</label>
+              <label><input type="checkbox" checked /> 主力换月提醒</label>
+            </div>
+
+            <div class="form-label">提前提醒天数</div>
+            <div>
+              <input id="leadDaysInput" class="input mono" style="width:100px;" value="10" />
+              <span class="muted" style="margin-left:6px;">自然日（1–60 天，默认 10 天）</span>
+              <div id="leadDaysErr" class="err-text" style="display:none;">提前提醒天数必须在 1 到 60 之间</div>
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;padding-top:12px;border-top:1px solid hsl(var(--border));">
+            <button type="button" class="btn">取消</button>
+            <button type="button" class="btn primary" id="saveRuleBtn">保存规则</button>
+          </div>
+        </div>
+
+        <!-- 右：期货告警历史卡片 -->
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong style="font-size:14px;">实时告警流（期货示例）</strong>
+            <span class="muted" style="font-size:12px;">当前交易日 <span class="mono">2026-12-07</span>（夜盘）</span>
+          </div>
+
+          <div class="alert-item">
+            <div class="alert-bar danger"></div>
+            <div style="flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="pill accent">期货</span>
+                <span class="pill">策略监控</span>
+                <span class="mono" style="font-weight:600;">AU888.SHFE</span>
+                <span class="sec">沪金主连</span>
+                <span class="spacer"></span>
+                <span class="muted mono" style="font-size:11px;">22:15:08</span>
+              </div>
+              <div>策略「双均线多空趋势突破」触发<strong class="bull">开多</strong>信号 · 现价 <span class="mono">628.40</span> · <span class="mono bull">+1.82%</span></div>
+            </div>
+          </div>
+
+          <div class="alert-item">
+            <div class="alert-bar"></div>
+            <div style="flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="pill accent">期货</span>
+                <span class="pill">策略监控</span>
+                <span class="mono" style="font-weight:600;">RB888.SHFE</span>
+                <span class="sec">螺纹钢主连</span>
+                <span class="spacer"></span>
+                <span class="muted mono" style="font-size:11px;">21:42:19</span>
+              </div>
+              <div>策略「双均线多空趋势突破」触发<strong class="bear">开空</strong>信号 · 现价 <span class="mono">3,285</span> · <span class="mono bear">-2.15%</span></div>
+            </div>
+          </div>
+
+          <div class="alert-item">
+            <div class="alert-bar warn"></div>
+            <div style="flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="pill accent">期货</span>
+                <span class="pill warn">信号/持仓异动</span>
+                <span class="mono" style="font-weight:600;">LC888.GFEX</span>
+                <span class="sec">碳酸锂主连</span>
+                <span class="spacer"></span>
+                <span class="muted mono" style="font-size:11px;">14:32:04</span>
+              </div>
+              <div>涨停预警 · 现价 <span class="mono">81,200</span> · 涨跌幅 <span class="mono bull">+7.00%</span> · 持仓 <span class="mono">284,500</span>手（增仓 <span class="mono bull">+19,400</span>手）</div>
+            </div>
+          </div>
+
+          <div class="alert-item">
+            <div class="alert-bar warn"></div>
+            <div style="flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="pill accent">期货</span>
+                <span class="pill warn">到期与换月</span>
+                <span class="mono" style="font-weight:600;">RB2612.SHFE</span>
+                <span class="sec">螺纹钢2612</span>
+                <span class="spacer"></span>
+                <span class="muted mono" style="font-size:11px;">09:00:12</span>
+              </div>
+              <div>合约临近到期（剩余 <span class="mono">8</span> 天，到期日 <span class="mono">2026-12-15</span>），请留意移仓或平仓风险</div>
+            </div>
+          </div>
+
+          <div class="alert-item">
+            <div class="alert-bar"></div>
+            <div style="flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="pill accent">期货</span>
+                <span class="pill accent">到期与换月</span>
+                <span class="mono" style="font-weight:600;">IF888.CFFEX</span>
+                <span class="sec">沪深300主连</span>
+                <span class="spacer"></span>
+                <span class="muted mono" style="font-size:11px;">09:30:05</span>
+              </div>
+              <div>主力合约已由 <span class="mono">IF2612.CFFEX</span> 切换至 <span class="mono">IF2701.CFFEX</span>（交易日 <span class="mono">2026-12-07</span>）</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 底部原型状态切换栏 -->
+  <div class="proto-bar" role="region" aria-label="原型视图与状态切换">
+    <span class="proto-tag">静态原型 · 996</span>
+    <button type="button" class="proto-btn active" data-view="screener" onclick="switchView('screener')">1. 策略筛选页</button>
+    <button type="button" class="proto-btn" data-view="settings" onclick="switchView('settings')">2. 期货策略设置</button>
+    <button type="button" class="proto-btn" data-view="monitor" onclick="switchView('monitor')">3. 监控规则与告警</button>
+    <span class="muted">|</span>
+    <button type="button" class="proto-btn" id="stateDefault" onclick="setState('default')">默认态</button>
+    <button type="button" class="proto-btn" id="stateDegrade" onclick="setState('degrade')">复权降级态</button>
+    <button type="button" class="proto-btn" id="stateEmpty" onclick="setState('empty')">空结果态</button>
+    <button type="button" class="proto-btn" id="stateValidation" onclick="setState('validation')">表单校验/未开行情态</button>
+  </div>
+
+  <script>
+    const titles = {
+      screener: ['策略筛选', '期货切页默认进入策略筛选，支持切换至行情列表'],
+      settings: ['策略设置（期货）', '期货专属基础过滤、主连换月复权口径与四向多空信号配置'],
+      monitor: ['监控中心（期货）', '多空策略监控、昨结涨跌停与持仓异动、合约临近到期与主力换月提醒'],
+    };
+
+    function switchView(v) {
+      document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
+      document.getElementById('view-' + v).classList.add('active');
+      document.querySelectorAll('.proto-btn[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+      document.getElementById('pageTitle').textContent = titles[v][0];
+      document.getElementById('pageSub').textContent = titles[v][1];
+      document.getElementById('subModeSeg').style.display = v === 'screener' ? 'inline-flex' : 'none';
+    }
+
+    function setState(st) {
+      document.getElementById('degradeBanner').style.display = st === 'degrade' ? 'flex' : 'none';
+      document.getElementById('resultTableWrap').style.display = st === 'empty' ? 'none' : 'block';
+      document.getElementById('emptyResult').style.display = st === 'empty' ? 'block' : 'none';
+      document.getElementById('realtimeOffBanner').style.display = st === 'validation' ? 'flex' : 'none';
+      const leadInput = document.getElementById('leadDaysInput');
+      const leadErr = document.getElementById('leadDaysErr');
+      const saveBtn = document.getElementById('saveRuleBtn');
+      if (st === 'validation') {
+        switchView('monitor');
+        selectRuleType('lifecycle');
+        leadInput.value = '0';
+        leadInput.classList.add('err');
+        leadErr.style.display = 'block';
+        saveBtn.disabled = true;
+      } else {
+        leadInput.value = '10';
+        leadInput.classList.remove('err');
+        leadErr.style.display = 'none';
+        saveBtn.disabled = false;
+        if (st === 'degrade' || st === 'empty') switchView('screener');
+      }
+    }
+
+    function selectRuleType(rt) {
+      document.querySelectorAll('#ruleTypeTabs .chip').forEach(c => c.classList.toggle('active', c.dataset.rtype === rt));
+      ['strategy', 'oi', 'lifecycle'].forEach(k => {
+        document.getElementById('rf-' + k).style.display = k === rt ? 'grid' : 'none';
+      });
+    }
+
+    document.querySelectorAll('#subModeSeg button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#subModeSeg button').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const sub = btn.dataset.sub;
+        document.getElementById('sub-strategy').style.display = sub === 'strategy' ? 'block' : 'none';
+        document.getElementById('sub-quotes').style.display = sub === 'quotes' ? 'block' : 'none';
+      });
+    });
+
+    document.querySelectorAll('#dirFilter .chip').forEach(chip => {
+      chip.addEventListener('click', () => {
+        document.querySelectorAll('#dirFilter .chip').forEach(c => c.classList.remove('active'));
+        chip.classList.add('active');
+        const dir = chip.dataset.dir;
+        document.querySelectorAll('#resultBody tr').forEach(tr => {
+          tr.style.display = (dir === 'all' || tr.dataset.dir === dir) ? '' : 'none';
+        });
+      });
+    });
+
+    document.querySelectorAll('#ruleTypeTabs .chip').forEach(c => {
+      c.addEventListener('click', () => selectRuleType(c.dataset.rtype));
+    });
+
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      document.documentElement.classList.toggle('dark');
+    });
+  </script>
+</body>
+</html>

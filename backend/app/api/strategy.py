@@ -218,6 +218,11 @@ def _strategy_detail(
         },
         "entry_signals": overrides.get("entry_signals", s.entry_signals) if overrides else s.entry_signals,
         "exit_signals": overrides.get("exit_signals", s.exit_signals) if overrides else s.exit_signals,
+        "entry_long_signals": overrides.get("entry_long_signals", getattr(s, "entry_long_signals", [])) if overrides else getattr(s, "entry_long_signals", []),
+        "exit_long_signals": overrides.get("exit_long_signals", getattr(s, "exit_long_signals", [])) if overrides else getattr(s, "exit_long_signals", []),
+        "entry_short_signals": overrides.get("entry_short_signals", getattr(s, "entry_short_signals", [])) if overrides else getattr(s, "entry_short_signals", []),
+        "exit_short_signals": overrides.get("exit_short_signals", getattr(s, "exit_short_signals", [])) if overrides else getattr(s, "exit_short_signals", []),
+        "rollover_adjust": overrides.get("rollover_adjust", getattr(s, "rollover_adjust", "back_diff")) if overrides else getattr(s, "rollover_adjust", "back_diff"),
         # 叠加条件 (每策略 overlay 硬过滤); 无覆盖时空列表
         "overlay_filter": (overrides.get("overlay_filter") if overrides else None) or [],
         "minute_exit_trigger_supported_signals": sorted(MINUTE_EXIT_TRIGGER_SIGNALS),
@@ -452,22 +457,53 @@ def run_all(req: RunAllRequest, request: Request):
         sid: dict((all_overrides.get(sid) or {}).get("params") or {})
         for sid in strategy_ids
     }
-    context = svc.build_strategy_context(
-        engine,
-        as_of,
-        strategy_ids,
-        timeframe=req.timeframe,
-        params_map=params_map,
-        overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-    )
+    overrides_map = {sid: all_overrides.get(sid, {}) for sid in strategy_ids}
     results: dict[str, dict] = {}
-    for sid, result in engine.run_all(
-        context,
-        params_map=params_map,
-        overrides_map={sid: all_overrides.get(sid, {}) for sid in strategy_ids},
-        strategy_ids=strategy_ids,
-    ).items():
-        results[sid] = {"total": result.total, "as_of": str(as_of)}
+
+    if req.asset_type == "futures" and strategy_ids:
+        # 期货策略可能配置不同主连复权口径 (back_diff / back_ratio / raw)，按口径分组构建 context (P1-6 / BR-03)
+        by_rollover: dict[str, list[str]] = {}
+        for sid in strategy_ids:
+            eff_roll = (
+                (all_overrides.get(sid) or {}).get("rollover_adjust")
+                or getattr(engine.get(sid), "rollover_adjust", "back_diff")
+                or "back_diff"
+            )
+            by_rollover.setdefault(str(eff_roll), []).append(sid)
+        for group_ids in by_rollover.values():
+            group_params = {sid: params_map[sid] for sid in group_ids}
+            group_overrides = {sid: overrides_map[sid] for sid in group_ids}
+            context = svc.build_strategy_context(
+                engine,
+                as_of,
+                group_ids,
+                timeframe=req.timeframe,
+                params_map=group_params,
+                overrides_map=group_overrides,
+            )
+            for sid, result in engine.run_all(
+                context,
+                params_map=group_params,
+                overrides_map=group_overrides,
+                strategy_ids=group_ids,
+            ).items():
+                results[sid] = {"total": result.total, "as_of": str(as_of)}
+    else:
+        context = svc.build_strategy_context(
+            engine,
+            as_of,
+            strategy_ids,
+            timeframe=req.timeframe,
+            params_map=params_map,
+            overrides_map=overrides_map,
+        )
+        for sid, result in engine.run_all(
+            context,
+            params_map=params_map,
+            overrides_map=overrides_map,
+            strategy_ids=strategy_ids,
+        ).items():
+            results[sid] = {"total": result.total, "as_of": str(as_of)}
 
     return {"as_of": str(as_of), "results": results}
 
@@ -483,15 +519,18 @@ def save_config(req: SaveConfigRequest, request: Request):
 
     _validate_scoring_config(req.overrides)
     _validate_overlay_filter(strategy, req.overrides)
+    _validate_futures_config(req.overrides)
     # 剥离与策略默认值相同的字段，只保存用户真正修改过的值
     overrides = _strip_defaults(req.strategy_id, req.overrides, engine)
 
     old = strategy_config.load_override(data_dir, req.strategy_id) or {}
     strategy_config.save_override(data_dir, req.strategy_id, overrides)
-    # 叠加条件改变策略结果, 而策略结果缓存键不含 overrides → 变化时必须清,
-    # 否则策略页读到旧缓存。仅在实际变化时清, 不波及普通保存。
-    if _overlay_changed(old.get("overlay_filter"), overrides.get("overlay_filter")):
+    if _runtime_config_changed(old, overrides):
         _invalidate_strategy_runtime(request)
+        if "futures" in strategy.meta.get("asset_types", []):
+            from app.services.screener import ScreenerService
+
+            ScreenerService.clear_history_cache("futures")
     return {"ok": True}
 
 
@@ -500,19 +539,56 @@ def patch_config(req: SaveConfigRequest, request: Request):
     engine = _get_engine(request)
     strategy = _get_public_strategy(engine, req.strategy_id)
     data_dir = _data_dir(request)
-    overrides = strategy_config.load_override(data_dir, req.strategy_id)
-    old_overlay = overrides.get("overlay_filter")
+    old = strategy_config.load_override(data_dir, req.strategy_id) or {}
+    overrides = dict(old)
     overrides.update(req.overrides)
     _validate_scoring_config(overrides)
     _validate_overlay_filter(strategy, overrides)
-    strategy_config.save_override(
-        data_dir,
-        req.strategy_id,
-        _strip_defaults(req.strategy_id, overrides, engine),
-    )
-    if _overlay_changed(old_overlay, overrides.get("overlay_filter")):
+    _validate_futures_config(overrides)
+    stripped = _strip_defaults(req.strategy_id, overrides, engine)
+    strategy_config.save_override(data_dir, req.strategy_id, stripped)
+    if _runtime_config_changed(old, stripped):
         _invalidate_strategy_runtime(request)
+        if "futures" in strategy.meta.get("asset_types", []):
+            from app.services.screener import ScreenerService
+
+            ScreenerService.clear_history_cache("futures")
     return {"ok": True}
+
+
+def _validate_futures_config(overrides: dict) -> None:
+    rollover = overrides.get("rollover_adjust")
+    if rollover is not None:
+        from app.futures.strategy_contract import VALID_ROLLOVER_ADJUST
+
+        if not isinstance(rollover, str) or rollover not in VALID_ROLLOVER_ADJUST:
+            raise HTTPException(
+                status_code=400,
+                detail="主连复权口径无效，仅支持 back_diff / back_ratio / raw",
+            )
+
+
+def _runtime_config_changed(old: dict, new: dict) -> bool:
+    if _overlay_changed(old.get("overlay_filter"), new.get("overlay_filter")):
+        return True
+    for key in (
+        "basic_filter",
+        "params",
+        "rollover_adjust",
+        "scoring",
+        "scoring_directions",
+        "scoring_replace",
+        "display_limit",
+        "entry_signals",
+        "exit_signals",
+        "entry_long_signals",
+        "exit_long_signals",
+        "entry_short_signals",
+        "exit_short_signals",
+    ):
+        if old.get(key) != new.get(key):
+            return True
+    return False
 
 
 def _overlay_changed(old, new) -> bool:
@@ -598,13 +674,21 @@ def _strip_defaults(strategy_id: str, overrides: dict, engine) -> dict:
         else:
             del result["basic_filter"]
 
+    if s and "rollover_adjust" in result and result["rollover_adjust"] == getattr(s, "rollover_adjust", "back_diff"):
+        del result["rollover_adjust"]
+
     return result
 
 
 @router.delete("/config/{strategy_id}")
 def reset_config(strategy_id: str, request: Request):
-    _get_public_strategy(_get_engine(request), strategy_id)
+    strategy = _get_public_strategy(_get_engine(request), strategy_id)
     strategy_config.delete_override(_data_dir(request), strategy_id)
+    _invalidate_strategy_runtime(request)
+    if "futures" in strategy.meta.get("asset_types", []):
+        from app.services.screener import ScreenerService
+
+        ScreenerService.clear_history_cache("futures")
     return {"ok": True}
 
 

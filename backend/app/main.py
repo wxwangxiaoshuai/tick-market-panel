@@ -352,14 +352,16 @@ async def _application_lifespan(app: FastAPI):
 
     _screener_svc = ScreenerService(repo)
     _etf_screener_svc = ScreenerService(repo, asset_type="etf")
+    _futures_screener_svc = ScreenerService(repo, asset_type="futures")
     # 去内置化补全(仅升级用户): 原内置策略按 ID 补回 custom (一次性,
     # 已自行迁移的不覆盖; 新装无旧版使用痕迹, 跳过保持策略库为空)。
     # 必须在 StrategyEngine 创建前完成, 否则首载拿不到刚补回的文件。
     _seeded_strategies = 0
     try:
-        from app.strategy.strategy_seeds import seed_missing_builtins
+        from app.strategy.strategy_seeds import seed_futures_builtins, seed_missing_builtins
 
         _seeded_strategies = seed_missing_builtins(store.data_dir)
+        _seeded_strategies += seed_futures_builtins(store.data_dir)
     except Exception as e:  # noqa: BLE001
         logger.warning("strategy seeding failed (ignored): %s", e)
     strategy_dirs = [
@@ -461,6 +463,10 @@ async def _application_lifespan(app: FastAPI):
     monitor_engine.set_history_loader(_screener_svc._load_enriched_history)
     # ETF 版历史加载器: asset_type=etf 的 strategy 型规则用 (读 kline_etf_enriched)。
     monitor_engine.set_history_loader_etf(_etf_screener_svc._load_enriched_history)
+    # 期货历史窗口、维表与换月表加载器: asset_type=futures 的策略与生命周期规则用。
+    monitor_engine.set_history_loader_futures(_futures_screener_svc._load_enriched_history_futures)
+    monitor_engine.set_futures_instruments_loader(repo.get_futures_instruments)
+    monitor_engine.set_futures_rollover_loader(repo.get_futures_rollover)
 
     # 自动迁移: 把旧 strategy_monitor_ids 同步为 type=strategy 规则 (统一到监控页)
     try:
@@ -479,6 +485,29 @@ async def _application_lifespan(app: FastAPI):
         logger.info("monitor engine loaded: %d rules", monitor_engine.rule_count)
     except Exception as e:  # noqa: BLE001
         logger.warning("monitor engine load failed: %s", e)
+    # 期货告警重启去重恢复: 从 AlertStore 恢复当前权威交易日已发出的期货去重键 (BR-06)
+    try:
+        from datetime import datetime as _dt_cls
+        from zoneinfo import ZoneInfo as _ZoneInfo
+
+        from app.futures.sessions import (
+            build_unbounded_trading_day_fn,
+            resolve_trading_date,
+        )
+
+        _td_fn = build_unbounded_trading_day_fn(repo.get_trading_dates())
+        _cur_futures_td = resolve_trading_date(
+            _dt_cls.now(_ZoneInfo("Asia/Shanghai")),
+            is_trading_day_fn=_td_fn,
+        )
+        _restored_cnt = monitor_engine.restore_futures_dedup_state(store.data_dir, _cur_futures_td)
+        if _restored_cnt:
+            logger.info("futures monitor dedup restored: %d keys for %s", _restored_cnt, _cur_futures_td)
+    except ValueError as e:
+        # 周末/节假日白天非交易时段 (06:00-18:00) 启动属正常 fail-closed，跳过恢复即可
+        logger.debug("futures monitor dedup restore skipped (non-trading session): %s", e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("futures monitor dedup restore failed (ignored): %s", e)
     # 模拟盘「绑定即评估」: 把账户绑定但无监控规则的策略注入评估循环
     # (set_rules 全量覆盖, 必须在其后注入; 失败不阻断启动)。
     try:

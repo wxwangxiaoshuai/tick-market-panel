@@ -162,12 +162,14 @@ class FuturesQuoteWorker:
         get_repo: Callable[[], Any],
         quote_demand: Any,
         on_updated: Callable[[], None],
+        on_snapshot: Callable[[pl.DataFrame, date, set[str]], None] | None = None,
         provider_resolver: Callable[[str], Any | None] | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._get_repo = get_repo
         self._quote_demand = quote_demand
         self._on_updated = on_updated
+        self._on_snapshot = on_snapshot
         self._resolve_provider = provider_resolver or _default_resolve_provider
         self._now_fn = now_fn or _default_now_bj
 
@@ -426,6 +428,11 @@ class FuturesQuoteWorker:
             last_update=now_ms,
         )
         self._on_updated()
+        if self._on_snapshot is not None:
+            try:
+                self._on_snapshot(enriched_df, authoritative_td, set(degraded_syms))
+            except Exception:
+                logger.exception("期货实时快照监控回调异常（已隔离）")
         return True
 
     # ── Helpers ──────────────────────────────────────────────
@@ -651,6 +658,7 @@ class FuturesQuoteWorker:
                 "oi_change": row["oi_change"],
                 "settlement_price": row["settlement_price"],
                 "pre_settlement": pre_settle,
+                "prev_close": prev_close_map.get(sym),
                 "pre_settlement_degraded": degraded,
                 "limit_up_price": row["limit_up_price"],
                 "limit_down_price": row["limit_down_price"],

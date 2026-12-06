@@ -48,7 +48,7 @@ SOURCE_LABELS = {
     "strategy": "策略", "signal": "信号", "price": "价格",
     "market": "异动", "ladder": "连板梯队", "sector": "板块",
     "volume_delta": "放量", "abnormal": "异动", "date": "日期提醒",
-    "paper": "模拟盘",
+    "paper": "模拟盘", "futures_lifecycle": "到期与换月",
 }
 
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
@@ -67,6 +67,8 @@ def _body_with_quote(body: str, ev: dict) -> str:
     默认告警的 message 已由引擎拼过引语 (monitor._default_message), 这里仅在正文
     尚未带引语时追加, 避免「现价」出现两遍 (自定义 message 的规则则补上这一句)。
     """
+    if "现价 " in body:
+        return body
     quote_tail = format_alert_quote(ev.get("price"), ev.get("change_pct"))
     if not quote_tail or body.endswith(quote_tail):
         return body
@@ -368,6 +370,7 @@ class QuoteService:
             get_repo=lambda: self._repo,
             quote_demand=self._quote_demand,
             on_updated=self._broadcast_futures_quote_updated,
+            on_snapshot=self._evaluate_futures_monitors,
         )
 
     # ================================================================
@@ -574,6 +577,144 @@ class QuoteService:
 
     def get_futures_latest_quote(self, symbol: str) -> dict | None:
         return self._futures_worker.get_latest_quote(symbol)
+
+    def _evaluate_futures_monitors(
+        self,
+        enriched_df: pl.DataFrame,
+        trading_date: date,
+        degraded_syms: set[str],
+    ) -> list[dict]:
+        """期货实时行情快照监控评估回调（热路径短路 + 异常与 Webhook 异步隔离）。"""
+        engine = (
+            getattr(self._app_state, "monitor_engine", None)
+            if self._app_state is not None
+            else None
+        )
+        if engine is None or not engine.has_asset_rules("futures"):
+            return []
+
+        from app.futures.strategy_contract import attach_futures_derived_metrics
+        from app.services import alert_store
+        from app.services.screener import _join_instruments
+
+        snap_df = enriched_df
+        if snap_df is not None and not snap_df.is_empty():
+            # 补齐 prev_close (compute_futures_enriched_incremental 存储裁剪不含该列)，
+            # 确保 pre_settlement 缺失降级时仍能按 prev_close 算出 change_pct (P1-1 / BR-04)
+            if "prev_close" not in snap_df.columns and hasattr(self, "_futures_worker"):
+                latest_q = self._futures_worker.get_latest_quotes()
+                if latest_q:
+                    pc_rows = [
+                        {"symbol": str(sym), "prev_close": q.get("prev_close")}
+                        for sym, q in latest_q.items()
+                        if q.get("prev_close") is not None
+                    ]
+                    if pc_rows:
+                        pc_df = pl.DataFrame(pc_rows, schema={"symbol": pl.Utf8, "prev_close": pl.Float64})
+                        snap_df = snap_df.join(pc_df, on="symbol", how="left")
+
+            snap_df = attach_futures_derived_metrics(snap_df)
+
+            # 补齐期货涨跌停布尔信号列 (P1-1 / FR-06 / BR-04)
+            limit_exprs: list[pl.Expr] = []
+            price_col = pl.col("raw_close") if "raw_close" in snap_df.columns else pl.col("close")
+            if "signal_limit_up" not in snap_df.columns:
+                if "limit_up_price" in snap_df.columns:
+                    limit_exprs.append(
+                        (
+                            pl.col("limit_up_price").is_not_null()
+                            & (pl.col("limit_up_price") > 0)
+                            & price_col.is_not_null()
+                            & (price_col >= pl.col("limit_up_price"))
+                        ).alias("signal_limit_up")
+                    )
+                else:
+                    limit_exprs.append(pl.lit(False).alias("signal_limit_up"))
+            if "signal_limit_down" not in snap_df.columns:
+                if "limit_down_price" in snap_df.columns:
+                    limit_exprs.append(
+                        (
+                            pl.col("limit_down_price").is_not_null()
+                            & (pl.col("limit_down_price") > 0)
+                            & price_col.is_not_null()
+                            & (price_col <= pl.col("limit_down_price"))
+                        ).alias("signal_limit_down")
+                    )
+                else:
+                    limit_exprs.append(pl.lit(False).alias("signal_limit_down"))
+            if limit_exprs:
+                snap_df = snap_df.with_columns(limit_exprs)
+
+            if degraded_syms:
+                snap_df = snap_df.with_columns(
+                    pl.col("symbol")
+                    .cast(pl.Utf8)
+                    .is_in(list(degraded_syms))
+                    .alias("_pre_settlement_degraded")
+                )
+            else:
+                snap_df = snap_df.with_columns(
+                    pl.lit(False).alias("_pre_settlement_degraded")
+                )
+            if self._repo is not None:
+                try:
+                    inst_df = self._repo.get_futures_instruments()
+                    if inst_df is not None and not inst_df.is_empty():
+                        snap_df = _join_instruments(
+                            snap_df, inst_df, asset_type="futures", as_of=trading_date
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("期货监控快照关联维表失败（忽略）: %s", exc)
+
+        events: list[dict] = []
+        try:
+            if snap_df is not None and not snap_df.is_empty():
+                events.extend(
+                    engine.evaluate(
+                        snap_df,
+                        asset_type="futures",
+                        reset_strategy_results=False,
+                        trading_date=trading_date,
+                    )
+                )
+        except Exception:
+            logger.exception("期货实时规则评估异常（已隔离）")
+
+        try:
+            events.extend(engine.evaluate_futures_lifecycle(trading_date=trading_date))
+        except Exception:
+            logger.exception("期货生命周期规则评估异常（已隔离）")
+
+        if not events:
+            return []
+
+        data_dir = (
+            self._repo.store.data_dir
+            if self._repo is not None and getattr(self._repo, "store", None) is not None
+            else None
+        )
+        if data_dir is not None:
+            try:
+                alert_store.append_many(data_dir, events)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("期货告警落盘失败: %s", exc)
+
+        try:
+            self._broadcast_alerts(events)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("期货告警 SSE 广播失败: %s", exc)
+
+        try:
+            self._maybe_send_system_notifications(events)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("期货系统通知投递失败: %s", exc)
+
+        try:
+            self._maybe_send_webhook(events, engine)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("期货 Webhook 投递失败: %s", exc)
+
+        return events
 
     def notify_strategy_results_updated(self) -> None:
         """策略监控完成实时结果更新后调用，仅刷新策略页结果缓存。"""

@@ -565,12 +565,22 @@ export interface StrategyLoadError {
   error: string
 }
 
+export type FuturesSignalDirection = 'entry_long' | 'exit_long' | 'entry_short' | 'exit_short'
+export type RolloverAdjustMethod = 'back_diff' | 'back_ratio' | 'raw'
+
 export interface ScreenerResult {
   as_of: string
   strategy: string | null
   rows: any[]
   total: number
   elapsed_ms: number
+  rollover_adjust_applied?: RolloverAdjustMethod | null
+  rollover_adjust_degraded?: boolean
+  rollover_adjust_degraded_symbols?: string[]
+  entry_long_hits?: Array<{ symbol: string; signals: string[] }>
+  exit_long_hits?: Array<{ symbol: string; signals: string[] }>
+  entry_short_hits?: Array<{ symbol: string; signals: string[] }>
+  exit_short_hits?: Array<{ symbol: string; signals: string[] }>
 }
 
 export interface ScreenerResultSummary {
@@ -1046,6 +1056,11 @@ export interface StrategyDetail {
   scoring_directions: Record<string, ScoringDirection>
   entry_signals: string[]
   exit_signals: string[]
+  entry_long_signals?: string[]
+  exit_long_signals?: string[]
+  entry_short_signals?: string[]
+  exit_short_signals?: string[]
+  rollover_adjust?: RolloverAdjustMethod
   // 叠加条件 (每策略 overlay 硬过滤); 无覆盖时空数组
   overlay_filter?: CustomSignalCondition[]
   minute_exit_trigger_supported_signals: string[]
@@ -1189,7 +1204,9 @@ export interface MonitorCondition {
   value?: number | null   // op 非 truth 时必填
 }
 
-export type StrategyNotifyEvent = 'buy_signal' | 'sell_signal' | 'pool_entry' | 'pool_exit'
+export type StrategyNotifyEvent =
+  | 'buy_signal' | 'sell_signal' | 'pool_entry' | 'pool_exit'
+  | 'entry_long' | 'exit_long' | 'entry_short' | 'exit_short'
 
 export type SectorKind = 'index' | 'concept' | 'industry'
 
@@ -1272,9 +1289,9 @@ export interface MonitorRule {
   id: string
   name: string
   enabled: boolean
-  type: 'strategy' | 'signal' | 'price' | 'market' | 'ladder' | 'sector' | 'abnormal' | 'volume_delta' | 'date'
-  asset_type?: 'stock' | 'etf' | 'index'
-  scope: 'symbols' | 'all' | 'sector' | 'watchlist_group'
+  type: 'strategy' | 'signal' | 'price' | 'market' | 'ladder' | 'sector' | 'abnormal' | 'volume_delta' | 'date' | 'futures_lifecycle'
+  asset_type?: 'stock' | 'etf' | 'index' | 'futures'
+  scope: 'symbols' | 'all' | 'sector' | 'watchlist_group' | 'all_main'
   symbols: string[]
   /** scope=watchlist_group 时绑定的自选分组 id (成员动态解析, 增删自选自动生效) */
   group_id?: string | null
@@ -1311,6 +1328,10 @@ export interface MonitorRule {
   // date 类型 (日期提醒): 纯日历窗口, 无行情 conditions
   remind_date?: string | null   // YYYY-MM-DD
   lead_days?: number            // 提前 N 天进入提醒窗口
+  // futures_lifecycle 类型 (期货到期与换月提醒)
+  notify_expire?: boolean
+  notify_rollover?: boolean
+  expire_lead_days?: number
   lot_id?: string               // 由「持仓提醒」页生成的规则, 托管在批次页 (监控中心只读)
 }
 
@@ -1525,6 +1546,7 @@ export interface MonitorRuleOptions {
   logics: { key: string; label: string }[]
   severities: { key: string; label: string }[]
   directions: { key: string; label: string }[]
+  futures_notify_events?: { key: string; label: string }[]
   intraday_signal_support: {
     available: boolean
     source: string | null
@@ -1558,6 +1580,9 @@ export interface AlertEvent {
   sector_level?: number | null
   window_change_pct?: number | null
   coverage_ratio?: number
+  asset_type?: 'stock' | 'etf' | 'index' | 'futures'
+  trading_date?: string
+  pre_settlement_degraded?: boolean
   valid_count?: number
   total_count?: number
   up_count?: number
@@ -2737,6 +2762,7 @@ export interface Preferences {
   futures_daily_provider?: string
   futures_minute_provider?: string
   futures_realtime_provider?: string
+  futures_realtime_enabled?: boolean
   data_source_job_timeout_s: number
   data_source_long_job_timeout_s: number
   minute_batch_compress: boolean
@@ -4157,7 +4183,7 @@ export const api = {
   dataVersions: () => request<{ versions: Record<string, string> }>('/api/intraday/data-versions', { quiet: true }),
 
   // timeframe='all' 时不传参数 → 后端不过滤周期, 返回日线+分钟合并列表
-  screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index', timeframe: '1d' | '1m' | 'all' = '1d') => {
+  screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index' | 'futures', timeframe: '1d' | '1m' | 'all' = '1d') => {
     const data = await request<{
       strategies: StrategyDetail[]
       load_errors?: StrategyLoadError[]
@@ -5306,10 +5332,24 @@ export const api = {
   strategyPublish: (strategyId: string) =>
     request<{ ok: boolean; strategy_id: string }>(`/api/strategies/${encodeURIComponent(strategyId)}/publish`, { method: 'POST' }),
 
-  strategyRun: (strategyId: string, params?: Record<string, any>, asOf?: string, pool?: string[]) =>
+  strategyRun: (
+    strategyId: string,
+    params?: Record<string, any>,
+    asOf?: string,
+    pool?: string[],
+    assetType?: 'stock' | 'etf' | 'futures',
+    timeframe?: '1d' | '1m',
+  ) =>
     request<ScreenerResult>('/api/strategies/run', {
       method: 'POST',
-      body: JSON.stringify({ strategy_id: strategyId, params, as_of: asOf ?? null, pool }),
+      body: JSON.stringify({
+        strategy_id: strategyId,
+        params,
+        as_of: asOf ?? null,
+        pool,
+        ...(assetType ? { asset_type: assetType } : {}),
+        ...(timeframe ? { timeframe } : {}),
+      }),
     }),
 
   strategyRunAll: (asOf?: string) =>
