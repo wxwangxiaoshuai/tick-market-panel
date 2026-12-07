@@ -58,6 +58,13 @@ function num(v: number | null | undefined, digits = 3): string {
   return v != null && Number.isFinite(v) ? v.toFixed(digits) : '—'
 }
 
+import {
+  DEFAULT_FUTURES_FORM_STATE,
+  FuturesBacktestConfigSection,
+  type FuturesBacktestFormState,
+} from './components/FuturesBacktestConfigSection'
+import { FuturesMissingDataPanel } from './components/FuturesMetricsAndDiagnostics'
+
 export function StrategyOptimizer() {
   const task = useRobustTask()
   const { data: stratData } = useQuery({ queryKey: QK.strategyList(), queryFn: () => api.strategyList() })
@@ -75,6 +82,14 @@ export function StrategyOptimizer() {
   const [kSegments, setKSegments] = useState(4)
   const [minTrades, setMinTrades] = useState(30)
   const [applying, setApplying] = useState(false)
+  const [futuresCfg, setFuturesCfg] = useState<FuturesBacktestFormState>(DEFAULT_FUTURES_FORM_STATE)
+  const [minuteFill, setMinuteFill] = useState(false)
+  const isFutures = (sweep.selected?.asset_types ?? []).includes('futures')
+    && !(sweep.selected?.asset_types ?? []).includes('stock')
+
+  useEffect(() => {
+    if (isFutures && mode === 'full') setMode('position')
+  }, [isFutures, mode])
 
   // 刷新/切页后: 恢复未完成的稳健优化任务
   useEffect(() => {
@@ -111,7 +126,10 @@ export function StrategyOptimizer() {
       overrides: sweep.selected ? buildDefaultOverrides(sweep.selected) : undefined,
       start,
       end,
-      mode,
+      mode: isFutures ? 'position' : mode,
+      ...(isFutures
+        ? { asset_type: 'futures' as const, minute_fill: minuteFill, ...futuresCfg }
+        : {}),
     })
   }
 
@@ -196,11 +214,26 @@ export function StrategyOptimizer() {
 
         <div>
           <label className="mb-1.5 block text-xs font-medium text-secondary">模式</label>
-          <select value={mode} onChange={e => setMode(e.target.value as any)} className={INPUT_CLS}>
-            <option value="position">组合仓位</option>
-            <option value="full">全量独立</option>
+          <select
+            value={isFutures ? 'position' : mode}
+            onChange={e => setMode(e.target.value as any)}
+            className={INPUT_CLS}
+            disabled={isFutures}
+          >
+            <option value="position">{isFutures ? '期货保证金持仓 (position)' : '组合仓位'}</option>
+            {!isFutures && <option value="full">全量独立</option>}
           </select>
         </div>
+
+        {isFutures && (
+          <FuturesBacktestConfigSection
+            value={futuresCfg}
+            onChange={setFuturesCfg}
+            minuteFill={minuteFill}
+            onMinuteFillChange={setMinuteFill}
+            compact
+          />
+        )}
 
         <SweepParamList params={sweep.params} sweeps={sweep.sweeps} updateSweep={sweep.updateSweep} hiddenLabels={sweep.hiddenParamLabels} />
         <CombosHint show={!!sweep.strategyId} combos={sweep.combos} gridError={sweep.gridError} />
@@ -219,7 +252,11 @@ export function StrategyOptimizer() {
 
       {/* ── 结果面板 ── */}
       <div className="min-h-0 rounded-card border border-border bg-surface p-4 overflow-y-auto">
-        {task?.error && (
+        {task?.missingData ? (
+          <div className="mb-3">
+            <FuturesMissingDataPanel report={task.missingData} />
+          </div>
+        ) : task?.error && (
           <div className="mb-3 rounded-input border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">{task.error}</div>
         )}
 
@@ -338,11 +375,23 @@ export function StrategyOptimizer() {
                     <th className="px-2 py-1.5 text-right">全窗IS</th>
                     <th className="px-2 py-1.5 text-right">退化</th>
                     <th className="px-2 py-1.5 text-right">交易数</th>
+                    {result.results.some(r => r.futures_metrics != null) && (
+                      <>
+                        <th className="px-2 py-1.5 text-right">最高风险度</th>
+                        <th className="px-2 py-1.5 text-right">移仓成本</th>
+                        <th className="px-2 py-1.5 text-right">强平次数</th>
+                      </>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
                   {result.results.slice(0, 50).map(r => (
-                    <ResultRow key={r.rank} row={r} k={result.k_segments} />
+                    <ResultRow
+                      key={r.rank}
+                      row={r}
+                      k={result.k_segments}
+                      showFutures={result.results.some(item => item.futures_metrics != null)}
+                    />
                   ))}
                 </tbody>
               </table>
@@ -359,12 +408,12 @@ export function StrategyOptimizer() {
   )
 }
 
-function ResultRow({ row, k }: { row: RobustResultRow; k: number }) {
+function ResultRow({ row, k, showFutures }: { row: RobustResultRow; k: number; showFutures?: boolean }) {
   if (row.error) {
     return (
       <tr className="border-b border-border/40">
         <td className="px-2 py-1.5 text-secondary">{row.rank}</td>
-        <td className="px-2 py-1.5" colSpan={k + 7}>
+        <td className="px-2 py-1.5" colSpan={k + (showFutures ? 10 : 7)}>
           <span className="text-foreground">{Object.entries(row.params).map(([kk, v]) => `${kk}=${v}`).join(', ')}</span>
           <span className="ml-2 text-red-400">失败: {row.error.slice(0, 50)}</span>
         </td>
@@ -393,6 +442,23 @@ function ResultRow({ row, k }: { row: RobustResultRow; k: number }) {
         {row.degradation_pct != null ? fmtPct(row.degradation_pct) : '—'}
       </td>
       <td className="px-2 py-1.5 text-right">{row.trades_total ?? '—'}</td>
+      {showFutures && (
+        <>
+          <td className="mono px-2 py-1.5 text-right">
+            {row.futures_metrics?.max_risk_ratio != null
+              ? `${(row.futures_metrics.max_risk_ratio * 100).toFixed(1)}%`
+              : '—'}
+          </td>
+          <td className="mono px-2 py-1.5 text-right">
+            {row.futures_metrics?.rollover_cost != null
+              ? `¥${row.futures_metrics.rollover_cost.toFixed(0)}`
+              : '—'}
+          </td>
+          <td className="mono px-2 py-1.5 text-right">
+            {row.futures_metrics?.forced_liquidation_count ?? '—'}
+          </td>
+        </>
+      )}
     </tr>
   )
 }

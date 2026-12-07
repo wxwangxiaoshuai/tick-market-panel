@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import type { FuturesBacktestParams, FuturesMissingDataReport } from './api'
 import { fetchRunningTask, reportTaskFinished, reportTaskRunning } from './taskRegistry'
 
 /** Walk-forward 任务管理 (SSE + job_key 回吐 + 重连)。与 robustTask 同构。 */
@@ -51,9 +52,10 @@ export interface WalkForwardTask {
   result: WalkForwardResult | null
   progress: WFProgress | null
   error: string | null
+  missingData?: FuturesMissingDataReport | null
 }
 
-export interface StartWalkForwardParams {
+export interface StartWalkForwardParams extends FuturesBacktestParams {
   strategy_id: string
   param_grid: Record<string, any>
   objective: string
@@ -66,6 +68,8 @@ export interface StartWalkForwardParams {
   start?: string | null
   end?: string | null
   mode?: 'position' | 'full'
+  asset_type?: 'stock' | 'etf' | 'futures'
+  minute_fill?: boolean
 }
 
 let current: WalkForwardTask | null = null
@@ -108,13 +112,39 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
   return sp.toString()
 }
 
-function connectSSE(url: string): void {
+async function connectSSE(url: string): Promise<void> {
   const id = current?.id ?? ++taskSeq
 
   if (eventSource) {
     eventSource.close()
     eventSource = null
   }
+
+  // HTTP 4xx pre-flight probe (e.g. mode='full' rejected for futures)
+  try {
+    const probe = await fetch(url, { headers: { Accept: 'text/event-stream' } })
+    if (!probe.ok) {
+      let message = `walk-forward 请求失败 (${probe.status})`
+      let missingData: FuturesMissingDataReport | null = null
+      try {
+        const body = await probe.json()
+        if (typeof body?.detail === 'string') {
+          message = body.detail
+        } else if (body?.detail && typeof body.detail === 'object') {
+          message = body.detail.message ?? message
+          missingData = body.detail.missing_data ?? null
+        }
+      } catch { /* ignore */ }
+      await probe.body?.cancel().catch(() => {})
+      if (current?.id === id) {
+        current = { ...current, isPending: false, error: message, missingData }
+        emit()
+        finishTaskRegistry()
+      }
+      return
+    }
+    await probe.body?.cancel().catch(() => {})
+  } catch { /* fallback to EventSource */ }
 
   const es = new EventSource(url)
   eventSource = es
@@ -168,11 +198,13 @@ function connectSSE(url: string): void {
     if (current?.id !== id) return
     if (e.data) {
       try {
-        const msg = JSON.parse(e.data)?.message ?? 'walk-forward 出错'
-        current = { ...current, isPending: false, error: msg }
+        const parsed = JSON.parse(e.data)
+        const msg = parsed?.message ?? 'walk-forward 出错'
+        const missingData = (parsed?.missing_data ?? null) as FuturesMissingDataReport | null
+        current = { ...current, isPending: false, error: msg, missingData }
         emit()
       } catch {
-        current = { ...current, isPending: false, error: 'walk-forward 出错' }
+        current = { ...current, isPending: false, error: 'walk-forward 出错', missingData: null }
         emit()
       }
       es.close()
@@ -215,8 +247,31 @@ export function startWalkForward(params: StartWalkForwardParams): void {
   currentJobKey = null
   reconnectAttempts = 0
   const id = ++taskSeq
-  current = { id, isPending: true, result: null, progress: null, error: null }
+  current = { id, isPending: true, result: null, progress: null, error: null, missingData: null }
   emit()
+
+  const futuresQuery = params.asset_type === 'futures'
+    ? {
+        asset_type: params.asset_type,
+        minute_fill: params.minute_fill ? 1 : undefined,
+        rollover_adjust: params.rollover_adjust ?? undefined,
+        roll_timing: params.roll_timing,
+        position_sizing_mode: params.position_sizing_mode,
+        fixed_lots: params.fixed_lots,
+        margin_pct_per_trade: params.margin_pct_per_trade,
+        notional_pct_per_trade: params.notional_pct_per_trade,
+        max_margin_ratio: params.max_margin_ratio,
+        slippage_ticks: params.slippage_ticks,
+        fee_multiplier: params.fee_multiplier,
+        lock_margin_mode: params.lock_margin_mode,
+        warning_ratio: params.warning_ratio,
+        force_close_ratio: params.force_close_ratio,
+        force_close_policy: params.force_close_policy,
+        expiry_close_days_before: params.expiry_close_days_before,
+      }
+    : params.asset_type && params.asset_type !== 'stock'
+      ? { asset_type: params.asset_type }
+      : {}
 
   const qs = buildQuery({
     strategy_id: params.strategy_id,
@@ -231,6 +286,7 @@ export function startWalkForward(params: StartWalkForwardParams): void {
     start: params.start ?? undefined,
     end: params.end ?? undefined,
     mode: params.mode,
+    ...futuresQuery,
   })
 
   localStorage.setItem(RECONNECT_KEY, qs)
@@ -286,7 +342,7 @@ export function tryReconnectWalkForward(): boolean {
     return false
   }
   const id = ++taskSeq
-  current = { id, isPending: true, result: null, progress: null, error: null }
+  current = { id, isPending: true, result: null, progress: null, error: null, missingData: null }
   emit()
   connectSSE(`/api/backtest/walkforward/stream?${qs}`)
   return true

@@ -37,6 +37,16 @@ import { WarmupBadge } from '@/components/WarmupBadge'
 import { DatePicker } from '@/components/DatePicker'
 import { toast } from '@/components/Toast'
 import { StrategyNavChart } from './charts/StrategyNavChart'
+import {
+  DEFAULT_FUTURES_FORM_STATE,
+  FuturesBacktestConfigSection,
+  type FuturesBacktestFormState,
+} from './components/FuturesBacktestConfigSection'
+import {
+  FuturesAlertBanners,
+  FuturesMetricsBar,
+  FuturesMissingDataPanel,
+} from './components/FuturesMetricsAndDiagnostics'
 import { ReturnDistributionChart } from './charts/ReturnDistributionChart'
 import { TradeKlineModal, type TradeNavSource } from './components/TradeKlineModal'
 import { PicksSymbolKlineModal } from './components/PicksSymbolKlineModal'
@@ -407,6 +417,12 @@ function ExitReasonBadge({ reason, signalId, signalNames }: { reason: string; si
     trailing_stop: { label: '移损', cls: 'bg-orange-500/10 text-orange-400 border-orange-500/30' },
     trailing_take_profit: { label: '回撤止盈', cls: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' },
     max_hold: { label: '超期', cls: 'bg-amber-400/10 text-amber-400 border-amber-400/30' },
+    max_hold_days: { label: '超期', cls: 'bg-amber-400/10 text-amber-400 border-amber-400/30' },
+    reverse: { label: '反手', cls: 'bg-sky-500/10 text-sky-400 border-sky-500/30' },
+    rollover: { label: '换月', cls: 'bg-indigo-500/10 text-indigo-400 border-indigo-500/30' },
+    forced_liquidation: { label: '强平', cls: 'bg-red-600/15 text-red-500 border-red-500/40' },
+    contract_expiry: { label: '到期', cls: 'bg-amber-500/15 text-amber-500 border-amber-500/40' },
+    end_of_backtest: { label: '期末', cls: 'bg-secondary/10 text-secondary border-border' },
     pending_exit: { label: '待卖', cls: 'bg-orange-400/10 text-orange-400 border-orange-400/30' },
     end: { label: '期末', cls: 'bg-secondary/10 text-secondary border-border' },
   }
@@ -812,13 +828,13 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
   )
 })
 
-function StockPoolPicker({ value, onChange, assetType = 'stock' }: { value: string; onChange: (value: string) => void; assetType?: 'stock' | 'etf' }) {
+function StockPoolPicker({ value, onChange, assetType = 'stock' }: { value: string; onChange: (value: string) => void; assetType?: 'stock' | 'etf' | 'futures' }) {
   const symbols = useMemo(() => value.split(',').map(s => s.trim()).filter(Boolean), [value])
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
   const [symbolNames, setSymbolNames] = useState<Record<string, string>>({})
   const ref = useRef<HTMLDivElement>(null)
-  const searchAssetTypes = assetType === 'etf' ? 'stock,etf' : 'stock'
+  const searchAssetTypes = assetType === 'futures' ? 'futures' : assetType === 'etf' ? 'stock,etf' : 'stock'
   const search = useQuery({
     queryKey: QK.instrumentSearch(query, searchAssetTypes),
     queryFn: () => api.instrumentSearch(query, 20, searchAssetTypes),
@@ -999,7 +1015,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [strategyGroup, setStrategyGroup] = useState<StrategyGroup>('all')
   const [libraryGroup, setLibraryGroup] = useState('all')
   const [symbols, setSymbols] = useState(snapshotInput?.symbols.join(',') ?? saved?.symbols ?? '')
-  const [assetType, setAssetType] = useState<'stock' | 'etf'>(snapshotInput ? 'stock' : saved?.assetType ?? 'stock')
+  const [assetType, setAssetType] = useState<'stock' | 'etf' | 'futures'>(snapshotInput ? 'stock' : saved?.assetType ?? 'stock')
+  const [futuresCfg, setFuturesCfg] = useState<FuturesBacktestFormState>(DEFAULT_FUTURES_FORM_STATE)
+  const isFutures = assetType === 'futures'
   const [priceBasis, setPriceBasis] = useState<BacktestPriceBasis>(snapshotInput ? 'qfq' : readPriceBasis(saved?.priceBasis))
   const dynamicMode = priceBasis === 'dynamic'
   const enginePriceViews = useQuery({
@@ -1084,7 +1102,25 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     if (!loadCandidate) return
     const cfg = (loadCandidate.config ?? {}) as Record<string, any>
     if (cfg.strategy_id) setSelectedStrategy(String(cfg.strategy_id))
-    if (cfg.asset_type === 'stock' || cfg.asset_type === 'etf') setAssetType(cfg.asset_type)
+    if (cfg.asset_type === 'stock' || cfg.asset_type === 'etf' || cfg.asset_type === 'futures') setAssetType(cfg.asset_type)
+    if (cfg.asset_type === 'futures') {
+      setFuturesCfg({
+        rollover_adjust: cfg.rollover_adjust ?? DEFAULT_FUTURES_FORM_STATE.rollover_adjust,
+        roll_timing: cfg.roll_timing ?? DEFAULT_FUTURES_FORM_STATE.roll_timing,
+        position_sizing_mode: cfg.position_sizing_mode ?? DEFAULT_FUTURES_FORM_STATE.position_sizing_mode,
+        fixed_lots: cfg.fixed_lots ?? DEFAULT_FUTURES_FORM_STATE.fixed_lots,
+        margin_pct_per_trade: cfg.margin_pct_per_trade ?? DEFAULT_FUTURES_FORM_STATE.margin_pct_per_trade,
+        notional_pct_per_trade: cfg.notional_pct_per_trade ?? DEFAULT_FUTURES_FORM_STATE.notional_pct_per_trade,
+        max_margin_ratio: cfg.max_margin_ratio ?? DEFAULT_FUTURES_FORM_STATE.max_margin_ratio,
+        slippage_ticks: cfg.slippage_ticks ?? DEFAULT_FUTURES_FORM_STATE.slippage_ticks,
+        fee_multiplier: cfg.fee_multiplier ?? DEFAULT_FUTURES_FORM_STATE.fee_multiplier,
+        lock_margin_mode: cfg.lock_margin_mode ?? DEFAULT_FUTURES_FORM_STATE.lock_margin_mode,
+        warning_ratio: cfg.warning_ratio ?? DEFAULT_FUTURES_FORM_STATE.warning_ratio,
+        force_close_ratio: cfg.force_close_ratio ?? DEFAULT_FUTURES_FORM_STATE.force_close_ratio,
+        force_close_policy: cfg.force_close_policy ?? DEFAULT_FUTURES_FORM_STATE.force_close_policy,
+        expiry_close_days_before: cfg.expiry_close_days_before ?? DEFAULT_FUTURES_FORM_STATE.expiry_close_days_before,
+      })
+    }
     setPriceBasis(readPriceBasis(cfg.price_basis))
     if ('symbols' in cfg) {
       setSymbols(Array.isArray(cfg.symbols) ? cfg.symbols.join(',') : String(cfg.symbols ?? ''))
@@ -1220,8 +1256,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   // 预热/同步/修复期间统计为 null 是未知态 (stats_pending 契约, 同 Dashboard.isDataStatusPending),
   // 不得误判成"缺数据"禁用回测 — 等真实统计就绪再判
   const statsPending = dataStatus.data?.stats_pending === true || dataStatus.data?.indicators_ready === false
-  const backtestDataUnavailable = !snapshotInput && dataStatus.isSuccess && !statsPending && !earliestDate
-  const backtestDataLabel = assetType === 'etf' ? 'ETF 指标数据' : '股票指标数据'
+  const backtestDataUnavailable = !snapshotInput && !isFutures && dataStatus.isSuccess && !statsPending && !earliestDate
+  const backtestDataLabel = assetType === 'futures' ? '期货行情数据' : assetType === 'etf' ? 'ETF 指标数据' : '股票指标数据'
 
   const resetConfigFromDetail = (detail: StrategyDetail) => {
     setStrategyParams(strategyDefaultParams(detail))
@@ -1365,8 +1401,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       start: start || null,
       end: end || undefined,
       matching,
-      entry_fill: entryFill,
-      exit_fill: exitFill,
+      entry_fill: isFutures ? (entryFill === 'close_t' ? 'close_t' : 'open_t+1') : entryFill,
+      exit_fill: isFutures ? (entryFill === 'close_t' ? 'close_t' : 'open_t+1') : exitFill,
       commission_pct: Number(fees) / 10000,
       stamp_tax_pct: Number(stampTax) / 1000,
       slippage_bps: Number(slippage),
@@ -1379,7 +1415,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         : {}),
       params: strategyParams,
       overrides: requestOverrides,
-      mode: simMode,
+      mode: isFutures ? 'position' : simMode,
       holding_days: Number(holdingDays) || 5,
       minute_fill: !dynamicMode && !isMinuteStrategy && highGranularity,
       regime_filter: useBuiltinMarketFilter
@@ -1392,6 +1428,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       filter_data_version: useLatest ? undefined
         : candidateFilterVersion ?? (force ? previousFilterVersion : undefined),
       force,
+      ...(isFutures ? futuresCfg : {}),
     })
   }
 
@@ -2021,6 +2058,17 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           <div className="rounded-btn border border-border bg-surface px-2.5 py-2 text-xs text-muted">加载策略配置…</div>
         )}
 
+        {isFutures && (
+          <FuturesBacktestConfigSection
+            value={futuresCfg}
+            onChange={setFuturesCfg}
+            entryFill={entryFill}
+            onEntryFillChange={(v) => { setEntryFill(v); setExitFill(v) }}
+            minuteFill={highGranularity}
+            onMinuteFillChange={setHighGranularity}
+          />
+        )}
+
         <button
           type="button"
           onClick={() => detail && setSettingsOpen(true)}
@@ -2538,7 +2586,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         )}
 
         {!snapshotInput && <DailyResultStaleNotice result={result} assetType={result?.config.asset_type === 'etf' ? 'etf' : 'stock'} />}
-        {backtestTask?.error && (
+        {backtestTask?.missingData ? (
+          <FuturesMissingDataPanel report={backtestTask.missingData} />
+        ) : backtestTask?.error && (
           <div className="text-sm text-danger bg-danger/10 border border-danger/30 rounded-btn px-3 py-2">
             <div>{backtestTask.error}</div>
             {result && (
@@ -2760,6 +2810,13 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   <Download className="h-3 w-3" />
                   导出
                 </button>
+              </div>
+            )}
+
+            {result.futures_metrics && (
+              <div className="space-y-2.5">
+                <FuturesAlertBanners metrics={result.futures_metrics} />
+                <FuturesMetricsBar metrics={result.futures_metrics} />
               </div>
             )}
 
@@ -2989,10 +3046,23 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                             }`}
                           >
                             <td className="px-4 py-2.5">
-                              <div className="font-medium text-foreground transition-colors group-hover:text-accent">
-                                {t.name || t.symbol}
+                              <div className="flex items-center gap-1.5 font-medium text-foreground transition-colors group-hover:text-accent">
+                                {t.side && (
+                                  <span
+                                    className={`inline-flex items-center rounded px-1 py-0.5 text-[10px] font-semibold ${
+                                      t.side === 'long'
+                                        ? 'bg-red-500/15 text-red-500'
+                                        : 'bg-emerald-500/15 text-emerald-500'
+                                    }`}
+                                  >
+                                    {t.side === 'long' ? '多' : '空'}
+                                  </span>
+                                )}
+                                <span>{t.contract_symbol || t.name || t.symbol}</span>
                               </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-muted">{t.symbol}</div>
+                              <div className="mt-0.5 font-mono text-[11px] text-muted">
+                                {t.signal_symbol ? `主连 ${t.signal_symbol}` : t.symbol}
+                              </div>
                             </td>
                             <td className="px-4 py-2.5">
                               <TradeLegCell trade={t} side="buy" signalNames={signalNames} />
@@ -3001,11 +3071,22 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                               <TradeLegCell trade={t} side="sell" signalNames={signalNames} />
                             </td>
                             <td className="px-4 py-2.5 text-right">
-                              <div className="num text-foreground">{fmtPct(t.position_pct, 2)}</div>
-                              <div className="mt-0.5 text-[11px] text-muted">
-                                <span className="num">{fmtLots(t.lots)}</span> 手
-                                <span className="ml-1 num">{fmtShares(t.shares)}</span> 股
-                              </div>
+                              {t.side ? (
+                                <>
+                                  <div className="num text-foreground">{t.lots ?? 0} 手</div>
+                                  <div className="mt-0.5 text-[11px] text-muted">
+                                    费 ¥{(t.commission ?? 0).toFixed(1)} · 滑 ¥{(t.slippage ?? 0).toFixed(1)}
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div className="num text-foreground">{fmtPct(t.position_pct, 2)}</div>
+                                  <div className="mt-0.5 text-[11px] text-muted">
+                                    <span className="num">{fmtLots(t.lots)}</span> 手
+                                    <span className="ml-1 num">{fmtShares(t.shares)}</span> 股
+                                  </div>
+                                </>
+                              )}
                             </td>
                             <td className={`px-4 py-2.5 text-right num ${priceColorClass(t.pnl_amount ?? t.pnl_pct)}`}>
                               <div>{fmtSignedMoney(t.pnl_amount)}</div>
@@ -3521,19 +3602,31 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-muted">资产类型</span>
                     <div className="inline-flex h-8 rounded-btn border border-border overflow-hidden">
-                      {(['stock', 'etf'] as const).map(t => (
+                      {(['stock', 'etf', 'futures'] as const).map(t => (
                         <button
                           key={t}
                           type="button"
-                          onClick={() => { setAssetType(t); setSelectedStrategy(null); setSymbols(''); setCandidateFilterVersion(undefined) }}
+                          onClick={() => {
+                            setAssetType(t)
+                            setSelectedStrategy(null)
+                            setSymbols('')
+                            setCandidateFilterVersion(undefined)
+                            if (t === 'futures') {
+                              setSimMode('position')
+                              if (entryFill === 'open_t') setEntryFill('open_t+1')
+                              if (priceBasis === 'dynamic') setPriceBasis('qfq')
+                            }
+                          }}
                           className={`h-full px-3 text-xs font-medium transition-colors cursor-pointer
                             ${assetType === t ? 'bg-accent/10 text-accent' : 'text-muted hover:text-foreground'}`}
                         >
-                          {t === 'stock' ? '股票' : 'ETF'}
+                          {t === 'stock' ? '股票' : t === 'etf' ? 'ETF' : '期货'}
                         </button>
                       ))}
                     </div>
-                    <span className="text-[11px] text-muted/70">ETF 仅技术类策略,读 ETF enriched</span>
+                    <span className="text-[11px] text-muted/70">
+                      {assetType === 'futures' ? '期货多空保证金引擎 (6 大交易所)' : 'ETF 仅技术类策略,读 ETF enriched'}
+                    </span>
                   </div>
                   <StockPoolPicker value={symbols} onChange={setSymbols} assetType={assetType} />
                   <div className="text-[11px] leading-5 text-muted">需要单票调试或自选池回测时再限定股票池；默认由基础过滤、策略条件与买卖触发器在全市场筛选。</div>

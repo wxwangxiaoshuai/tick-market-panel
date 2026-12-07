@@ -96,8 +96,11 @@ def validate_minute_backtest_coverage(
     """页面与 AI 工具共用分钟回测前置检查，不改变逐日回放的缺分区语义。"""
     if strategy.execution_backend != "minute_filter":
         return
+    if asset_type == "futures":
+        # 期货分钟回测由 futures_simulator.preflight_futures_backtest 按 trading_date 精确校验
+        return
     if asset_type != "stock":
-        raise ValueError("分钟策略回测当前仅支持 A 股 (stock)")
+        raise ValueError("分钟策略回测当前仅支持 A 股 (stock) 或期货 (futures)")
     if repo is None:
         raise ValueError("行情仓库未注入，无法检查分钟K覆盖范围")
     earliest = repo.earliest_minute_date()
@@ -675,6 +678,21 @@ class StrategyBacktestConfig:
     filter_data_version: str | None = None
     price_basis: BacktestPriceBasis = "qfq"
     snapshot: DailySnapshotRef | None = None
+    # 期货专属参数 (仅 asset_type == "futures" 生效，具向后兼容默认值)
+    rollover_adjust: Literal["back_diff", "back_ratio", "raw"] | None = None
+    roll_timing: Literal["roll_open", "roll_close"] = "roll_open"
+    position_sizing_mode: Literal["margin_pct", "fixed_lots", "notional_pct"] = "margin_pct"
+    fixed_lots: int = 1
+    margin_pct_per_trade: float = 0.20
+    notional_pct_per_trade: float = 0.50
+    max_margin_ratio: float = 0.80
+    slippage_ticks: int = 1
+    fee_multiplier: float = 1.0
+    lock_margin_mode: Literal["max_side", "both_sides"] = "max_side"
+    warning_ratio: float = 0.80
+    force_close_ratio: float = 1.00
+    force_close_policy: Literal["auto_reduce", "stop_on_liquidation"] = "auto_reduce"
+    expiry_close_days_before: int = 0
 
     def __post_init__(self) -> None:
         if self.price_basis not in ("qfq", "hfq", "dynamic"):
@@ -724,6 +742,8 @@ class StrategyBacktestResult:
     elapsed_ms: float = 0.0
     error: str | None = None
     evidence: dict | None = None
+    futures_metrics: dict | None = None
+    missing_data: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -1369,11 +1389,13 @@ class StrategyBacktestService:
         result_policy: BacktestResultPolicy | None = None,
         prepared_panel: PreparedPanelBacktest | None = None,
         evidence=None,
+        prepared_futures=None,
     ) -> StrategyBacktestResult:
         with ExitStack() as replay_scope:
             return self._run(
                 config, progress_cb, cancel_event, prepared, result_policy, prepared_panel, evidence,
                 replay_scope=replay_scope,
+                prepared_futures=prepared_futures,
             )
 
     def _run(
@@ -1387,6 +1409,7 @@ class StrategyBacktestService:
         evidence=None,
         *,
         replay_scope: ExitStack,
+        prepared_futures=None,
     ) -> StrategyBacktestResult:
         t0 = time.perf_counter()
         run_id = uuid.uuid4().hex[:10]
@@ -1416,6 +1439,18 @@ class StrategyBacktestService:
             )
         except ValueError as e:
             return _err(str(e))
+
+        if config.asset_type == "futures":
+            return self._run_futures(
+                config=config,
+                strategy=s,
+                run_id=run_id,
+                t0=t0,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                prepared_futures=prepared_futures,
+                result_policy=result_policy,
+            )
 
         dynamic = config.price_basis == "dynamic"
         if dynamic:
@@ -3253,7 +3288,194 @@ class StrategyBacktestService:
             "regime_filter": c.regime_filter,
             **({"entry_filters": c.entry_filters.model_dump()} if c.entry_filters and c.entry_filters.enabled else {}),
             **({"filter_data_version": c.filter_data_version} if c.filter_data_version else {}),
+            **(
+                {
+                    "rollover_adjust": c.rollover_adjust,
+                    "roll_timing": c.roll_timing,
+                    "position_sizing_mode": c.position_sizing_mode,
+                    "fixed_lots": c.fixed_lots,
+                    "margin_pct_per_trade": c.margin_pct_per_trade,
+                    "notional_pct_per_trade": c.notional_pct_per_trade,
+                    "max_margin_ratio": c.max_margin_ratio,
+                    "slippage_ticks": c.slippage_ticks,
+                    "fee_multiplier": c.fee_multiplier,
+                    "lock_margin_mode": c.lock_margin_mode,
+                    "warning_ratio": c.warning_ratio,
+                    "force_close_ratio": c.force_close_ratio,
+                    "force_close_policy": c.force_close_policy,
+                    "expiry_close_days_before": c.expiry_close_days_before,
+                }
+                if c.asset_type == "futures"
+                else {}
+            ),
         }
+
+    def _run_futures(
+        self,
+        *,
+        config: StrategyBacktestConfig,
+        strategy: StrategyDef,
+        run_id: str,
+        t0: float,
+        progress_cb: Callable[[dict], None] | None,
+        cancel_event: threading.Event | None,
+        prepared_futures,
+        result_policy: BacktestResultPolicy,
+    ) -> StrategyBacktestResult:
+        """Isolated China futures margin backtest orchestration (FR-01, BR-01)."""
+        from app.backtest.futures_simulator import (
+            FuturesMissingDataError,
+            generate_futures_signals,
+            preflight_futures_backtest,
+        )
+
+        def _ferr(msg: str, missing_data: dict | None = None) -> StrategyBacktestResult:
+            return StrategyBacktestResult(
+                run_id=run_id,
+                config=self._config_to_dict(config),
+                error=msg,
+                missing_data=missing_data,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+            )
+
+        if config.mode == "full":
+            return _ferr("期货回测仅支持保证金持仓模式 (mode='position')")
+        if config.entry_fill == "open_t":
+            return _ferr("期货日线回测仅支持 open_t+1 或 close_t 成交口径")
+        if config.snapshot is not None:
+            return _ferr("期货回测暂不支持日线快照模式")
+        if config.price_basis == "dynamic":
+            return _ferr("期货回测不支持 A 股动态复权模式")
+
+        try:
+            if prepared_futures is not None:
+                prepared = prepared_futures.slice_window(config.start, config.end)
+            else:
+                prepared = preflight_futures_backtest(self.engine.repo, config, strategy)
+            signal_panel, signals_by_date = generate_futures_signals(
+                prepared,
+                strategy,
+                config,
+                window_end=config.end,
+            )
+            ov = config.overrides or {}
+            meta_risk = strategy.meta.get("risk") or {}
+            ov_risk = ov.get("risk") or {}
+
+            def _resolve_risk_default(key: str, attr_val):
+                if key in ov_risk:
+                    return ov_risk.get(key)
+                if attr_val is not None:
+                    return attr_val
+                return meta_risk.get(key)
+
+            stop_loss = self._override_value(
+                ov,
+                "stop_loss",
+                _resolve_risk_default("stop_loss", strategy.stop_loss),
+            )
+            take_profit = self._normalize_pct(
+                self._override_value(
+                    ov,
+                    "take_profit",
+                    _resolve_risk_default("take_profit", getattr(strategy, "take_profit", None)),
+                ),
+                0.01,
+                5.0,
+            )
+            trailing_activate = self._normalize_pct(
+                self._override_value(
+                    ov,
+                    "trailing_take_profit_activate",
+                    _resolve_risk_default(
+                        "trailing_take_profit_activate",
+                        getattr(strategy, "trailing_take_profit_activate", None),
+                    ),
+                ),
+                0.01,
+                2.0,
+            )
+            trailing_drawdown = self._normalize_pct(
+                self._override_value(
+                    ov,
+                    "trailing_take_profit_drawdown",
+                    _resolve_risk_default(
+                        "trailing_take_profit_drawdown",
+                        getattr(strategy, "trailing_take_profit_drawdown", None),
+                    ),
+                ),
+                0.005,
+                0.5,
+            )
+            if (
+                trailing_activate is not None
+                and trailing_drawdown is not None
+                and trailing_drawdown > trailing_activate
+            ):
+                return _ferr(
+                    f"移动止盈回撤({trailing_drawdown:.0%})不能大于"
+                    f"激活涨幅({trailing_activate:.0%}), 请调整后再试"
+                )
+            max_hold_days = self._override_value(
+                ov,
+                "max_hold_days",
+                _resolve_risk_default("max_hold_days", strategy.max_hold_days),
+            )
+
+            out = self.engine.simulate_futures(
+                prepared,
+                signals_by_date,
+                config,
+                signal_panel=signal_panel,
+                strategy=strategy,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                trailing_activate=trailing_activate,
+                trailing_drawdown=trailing_drawdown,
+                max_hold_days=max_hold_days,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                include_monte_carlo=result_policy.include_monte_carlo,
+            )
+        except FuturesMissingDataError as exc:
+            return _ferr(str(exc), missing_data=exc.missing_data)
+        except ValueError as exc:
+            return _ferr(str(exc))
+
+        if out.get("error"):
+            return _ferr(str(out["error"]))
+
+        strategy_info = (
+            {
+                "id": str(strategy.meta.get("id") or config.strategy_id),
+                "name": str(strategy.meta.get("name") or config.strategy_id),
+                "description": strategy.meta.get("description", ""),
+                "asset_types": list(strategy.meta.get("asset_types") or ["futures"]),
+                "execution_backend": strategy.execution_backend,
+                "rollover_adjust": config.rollover_adjust
+                or getattr(strategy, "rollover_adjust", "back_diff"),
+            }
+            if result_policy.include_strategy_info
+            else {}
+        )
+
+        return StrategyBacktestResult(
+            run_id=run_id,
+            config=self._config_to_dict(config),
+            stats=out.get("stats", {}),
+            equity_curve=out.get("equity_curve", []) if result_policy.include_curves else [],
+            drawdown_curve=out.get("drawdown_curve", []) if result_policy.include_curves else [],
+            benchmark_curve=[],
+            trades=out.get("trades", []) if result_policy.include_trades else [],
+            per_symbol_stats=(
+                out.get("per_symbol_stats", [])
+                if result_policy.include_per_symbol_stats
+                else []
+            ),
+            strategy_info=strategy_info,
+            futures_metrics=out.get("futures_metrics"),
+            elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
+        )
 
     @staticmethod
     def _apply_score(

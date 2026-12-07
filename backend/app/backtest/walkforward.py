@@ -202,11 +202,32 @@ class WalkForwardService:
         from app.backtest.strategy import StrategyBacktestConfig
 
         t0 = time.perf_counter()
+        is_futures = cfg.backtest_kwargs.get("asset_type") == "futures"
+        if is_futures and cfg.backtest_kwargs.get("mode", "position") == "full":
+            raise ValueError("期货回测仅支持保证金持仓模式 (mode='position')")
         direction = cfg.direction or default_direction(cfg.objective)
         folds = generate_folds(cfg.start, cfg.end, cfg.train_days, cfg.test_days, cfg.step_days)
         n_total = len(folds)
 
-        shared_prepared = self._prepare_shared_matrix(cfg, folds)
+        prepared_futures = None
+        if is_futures:
+            from app.backtest.futures_simulator import preflight_futures_backtest
+
+            s = self.strategy_engine.get(cfg.strategy_id)
+            full_fut_cfg = StrategyBacktestConfig(
+                strategy_id=cfg.strategy_id,
+                symbols=cfg.symbols,
+                start=cfg.start,
+                end=cfg.end,
+                params=cfg.base_params,
+                overrides=cfg.overrides,
+                **cfg.backtest_kwargs,
+            )
+            prepared_futures = preflight_futures_backtest(
+                self.service.engine.repo, full_fut_cfg, s
+            )
+
+        shared_prepared = None if is_futures else self._prepare_shared_matrix(cfg, folds)
         shared_market_data = (
             shared_prepared.market_data if shared_prepared is not None else None
         )
@@ -270,7 +291,13 @@ class WalkForwardService:
                 overrides=cfg.overrides,
                 backtest_kwargs=is_backtest_kwargs,  # IS 强制 position, 堵前视泄漏
             )
-            if shared_market_data is None:
+            if prepared_futures is not None:
+                opt_res = self.optimizer.optimize(
+                    opt_cfg,
+                    cancel_event=cancel_event,
+                    prepared_futures=prepared_futures,
+                )
+            elif shared_market_data is None:
                 opt_res = self.optimizer.optimize(opt_cfg, cancel_event=cancel_event)
             else:
                 opt_res = self.optimizer.optimize(
@@ -308,7 +335,13 @@ class WalkForwardService:
                         matrix_cache_max_bytes=int(cfg.matrix_cache_max_mb) * 1024 * 1024,
                         market_data_override=shared_market_data,
                     )
-                if oos_prepared is None:
+                if prepared_futures is not None:
+                    oos_res = self.service.run(
+                        oos_cfg,
+                        cancel_event=cancel_event,
+                        prepared_futures=prepared_futures,
+                    )
+                elif oos_prepared is None:
                     oos_res = self.service.run(
                         oos_cfg,
                         cancel_event=cancel_event,
@@ -347,14 +380,29 @@ class WalkForwardService:
                 _norm(oos_objective, direction) < _norm(is_score, direction)
                 if (oos_objective is not None and is_score is not None) else None
             )
-            valid_records.append({
+            oos_stats = dict(oos_res.stats)
+            oos_fm = getattr(oos_res, "futures_metrics", None)
+            if oos_fm is not None:
+                oos_stats["max_risk_ratio"] = oos_fm.get("max_risk_ratio")
+                oos_stats["rollover_cost"] = oos_fm.get("rollover_cost")
+                oos_stats["forced_liquidation_count"] = oos_fm.get(
+                    "forced_liquidation_count"
+                )
+                oos_stats["close_today_fee_ratio"] = oos_fm.get(
+                    "close_today_fee_ratio"
+                )
+                oos_stats["liquidated"] = oos_fm.get("liquidated")
+            rec = {
                 **base,
                 "best_params": best_params,
                 "is_score": is_score,
                 "oos_objective": oos_objective,
                 "oos_degraded": oos_degraded,
-                "oos_stats": oos_res.stats,
-            })
+                "oos_stats": oos_stats,
+            }
+            if oos_fm is not None:
+                rec["oos_futures_metrics"] = oos_fm
+            valid_records.append(rec)
 
             if progress_cb is not None:
                 progress_cb({"type": "walkforward_progress", "done": done, "total": n_total, "fold": f.index})

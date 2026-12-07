@@ -2093,6 +2093,55 @@ export interface ResearchCandidateCreate {
 }
 
 // ===== Strategy Backtest =====
+export interface FuturesMissingDataReport {
+  invalid_symbols: { symbol: string; reason: string; message: string }[]
+  missing_specs: { symbol: string; missing_fields: string[] }[]
+  missing_rollover: { main_symbol: string; reason: string }[]
+  missing_daily_bars: { symbol: string; missing_count: number; missing_dates: string[]; date_ranges: string[] }[]
+  missing_minute_bars: { symbol: string; missing_count: number; missing_trading_dates: string[]; date_ranges: string[] }[]
+  suggestions: string[]
+}
+
+export interface FuturesMetrics {
+  max_risk_ratio: number
+  avg_margin_ratio: number
+  forced_liquidation_count: number
+  liquidated: boolean
+  liquidation_date: string | null
+  long_pnl: number
+  long_trades: number
+  long_win_rate: number
+  short_pnl: number
+  short_trades: number
+  short_win_rate: number
+  rollover_count: number
+  rollover_cost: number
+  close_today_fee: number
+  close_today_fee_ratio: number
+  total_commission: number
+  total_slippage: number
+  close_fallback_days: number
+  limit_reject_count: number
+  margin_reject_count: number
+}
+
+export interface FuturesBacktestParams {
+  rollover_adjust?: 'back_diff' | 'back_ratio' | 'raw' | null
+  roll_timing?: 'roll_open' | 'roll_close'
+  position_sizing_mode?: 'margin_pct' | 'fixed_lots' | 'notional_pct'
+  fixed_lots?: number
+  margin_pct_per_trade?: number
+  notional_pct_per_trade?: number
+  max_margin_ratio?: number
+  slippage_ticks?: number
+  fee_multiplier?: number
+  lock_margin_mode?: 'max_side' | 'both_sides'
+  warning_ratio?: number
+  force_close_ratio?: number
+  force_close_policy?: 'auto_reduce' | 'stop_on_liquidation'
+  expiry_close_days_before?: number
+}
+
 export interface StrategyBacktestTrade {
   symbol: string
   name?: string
@@ -2115,6 +2164,14 @@ export interface StrategyBacktestTrade {
   blocked_exit_days?: number
   entry_signal_id?: string | null
   exit_signal_id?: string | null
+  // Futures trade extensions (FR-12)
+  side?: 'long' | 'short'
+  contract_symbol?: string
+  signal_symbol?: string | null
+  offset_flag?: 'open' | 'close_yesterday' | 'close_today' | 'close_mixed' | string
+  commission?: number
+  slippage?: number
+  realized_pnl?: number
 }
 
 export interface BacktestEvidenceCheck {
@@ -2181,10 +2238,25 @@ export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
   stats: Record<string, any>
-  equity_curve: { date: string; value: number; cash?: number; positions?: number; exposure?: number }[]
-  drawdown_curve: { date: string; value: number }[]
+  equity_curve: {
+    date: string
+    value: number
+    cash?: number
+    positions?: number
+    exposure?: number
+    margin_used?: number
+    available_cash?: number
+    risk_ratio?: number
+    daily_mtm_pnl?: number
+    cumulative_open_pnl?: number
+    mark_basis?: 'settlement' | 'close_fallback'
+    events?: string[]
+  }[]
+  drawdown_curve: { date: string; value?: number; drawdown?: number }[]
   benchmark_curve?: { date: string; value: number; close?: number; name?: string; symbol?: string }[]
   trades: StrategyBacktestTrade[]
+  futures_metrics?: FuturesMetrics | null
+  missing_data?: FuturesMissingDataReport | null
   /** v1 因子归因: 入场信号日因子值快照 × 成交盈亏 (胜/败单均值对比); 无评分因子或分钟路径时为 null */
   factor_attribution?: {
     factors: { factor: string; win_mean: number | null; lose_mean: number | null; win_n: number; lose_n: number }[]

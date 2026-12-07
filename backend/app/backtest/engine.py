@@ -966,6 +966,32 @@ class BacktestEngine:
             exit_signal_ids,
         )
 
+    def simulate_futures(
+        self,
+        prepared,
+        signals_by_date: dict,
+        config,
+        *,
+        signal_panel: pl.DataFrame | None = None,
+        strategy=None,
+        **kwargs,
+    ) -> dict:
+        """Isolated China futures margin simulator entrypoint (BR-01)."""
+        from app.backtest.futures_simulator import FuturesSimulator
+
+        sim = FuturesSimulator()
+        if prepared.minute_enabled:
+            return sim.run_minute(
+                self.repo,
+                prepared,
+                signal_panel if signal_panel is not None else pl.DataFrame(),
+                signals_by_date,
+                strategy,
+                config,
+                **kwargs,
+            )
+        return sim.run_daily(prepared, signals_by_date, config, **kwargs)
+
     _reconcile_terminal_curve = staticmethod(LegacySimulator._reconcile_terminal_curve)
 
     _build_curves = staticmethod(LegacySimulator._build_curves)

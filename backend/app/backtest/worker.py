@@ -26,9 +26,16 @@ logger = logging.getLogger(__name__)
 class BacktestWorkerError(RuntimeError):
     """Raised when a spawned worker fails before returning a task result."""
 
-    def __init__(self, message: str, *, code: str = "WORKER_INTERRUPTED") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "WORKER_INTERRUPTED",
+        missing_data: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.missing_data = missing_data
 
 
 _CANCEL_GRACE_SECONDS = 5.0
@@ -377,11 +384,21 @@ def _worker_entry(task: dict[str, Any], event_queue, cancel_event) -> None:
     except BaseException as exc:
         with suppress(Exception):
             sampler.stop()
-        event_queue.put({
-            "type": "error",
-            "message": _error_message(exc),
-            "traceback": traceback.format_exc(),
-        })
+        from app.backtest.futures_simulator import FuturesMissingDataError
+
+        if isinstance(exc, FuturesMissingDataError):
+            event_queue.put({
+                "type": "error",
+                "code": "FUTURES_MISSING_DATA",
+                "message": str(exc),
+                "missing_data": exc.missing_data,
+            })
+        else:
+            event_queue.put({
+                "type": "error",
+                "message": _error_message(exc),
+                "traceback": traceback.format_exc(),
+            })
     finally:
         if store is not None:
             with suppress(Exception):
@@ -524,6 +541,12 @@ def run_worker_task(
                 raise BacktestWorkerError("研究节点执行失败", code=failure.get("code", "ENGINE_EXECUTION_FAILED"))
             if failure.get("code") == "SNAPSHOT_UNAVAILABLE":
                 raise BacktestWorkerError(failure["message"], code="SNAPSHOT_UNAVAILABLE")
+            if failure.get("code") == "FUTURES_MISSING_DATA":
+                raise BacktestWorkerError(
+                    failure.get("message", "回测中止：缺少必要的期货历史数据"),
+                    code="FUTURES_MISSING_DATA",
+                    missing_data=failure.get("missing_data"),
+                )
             raise BacktestWorkerError(
                 f"{failure.get('message', 'worker failed')}\n{failure.get('traceback', '')}".rstrip()
             )

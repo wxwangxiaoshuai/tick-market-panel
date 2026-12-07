@@ -51,17 +51,22 @@ export function StrategyNavChart({ result }: Props) {
   const rows = useMemo(() => {
     if (result.equity_curve.length < 2) return []
     const benchmarkByDate = new Map((result.benchmark_curve ?? []).map(r => [r.date.slice(0, 10), r.close ?? r.value]))
-    const ddByDate = new Map(result.drawdown_curve.map(r => [r.date.slice(0, 10), r.value * 100]))
+    const ddByDate = new Map(
+      result.drawdown_curve.map(r => [r.date.slice(0, 10), (r.drawdown ?? r.value ?? 0) * 100]),
+    )
     return result.equity_curve.map(r => {
       const date = r.date.slice(0, 10)
       const position = r.exposure != null ? r.exposure * 100
         : r.cash != null && r.value > 0 ? Math.max(0, Math.min(100, (1 - r.cash / r.value) * 100))
           : null
+      const riskRatio = r.risk_ratio != null ? r.risk_ratio * 100 : null
       return {
         date,
         nav: r.value,
         benchmark: benchmarkByDate.get(date) ?? null,
         position,
+        riskRatio,
+        events: r.events ?? [],
         drawdown: ddByDate.get(date) ?? null,
       }
     })
@@ -69,8 +74,10 @@ export function StrategyNavChart({ result }: Props) {
 
   const hasPosition = rows.some(r => r.position != null)
   const hasBenchmark = rows.some(r => r.benchmark != null)
+  const hasRiskRatio = result.futures_metrics != null && rows.some(r => r.riskRatio != null)
   const showPosition = hasPosition && !hidden.has('仓位')
   const showBenchmark = hasBenchmark && !hidden.has('同期上证指数')
+  const showRiskRatio = hasRiskRatio && !hidden.has('风险度')
   const rowsRef = useRef(rows)
   rowsRef.current = rows
   const hasData = rows.length > 0
@@ -149,8 +156,16 @@ export function StrategyNavChart({ result }: Props) {
       }, 0)
       benchmark.setData(rows.map(r => r.benchmark != null ? { time: r.date as Time, value: r.benchmark } : { time: r.date as Time }))
       seriesRef.current.push(benchmark)
+    } else if (showRiskRatio) {
+      const risk = chart.addSeries(LineSeries, {
+        color: '#f97316', lineWidth: 1, lineStyle: LineStyle.Dashed,
+        priceScaleId: 'left',
+        priceFormat: { type: 'custom', formatter: (v: number) => `${v.toFixed(0)}%`, minMove: 0.01 },
+      }, 0)
+      risk.setData(rows.map(r => r.riskRatio != null ? { time: r.date as Time, value: r.riskRatio } : { time: r.date as Time }))
+      seriesRef.current.push(risk)
     }
-    chart.applyOptions({ leftPriceScale: { visible: showBenchmark } })
+    chart.applyOptions({ leftPriceScale: { visible: showBenchmark || showRiskRatio } })
     // 重建窗格时恢复主图边距, 避免沿用回撤窗格的零上边距。
     chart.priceScale('right', 0).applyOptions({ scaleMargins: MAIN_PRICE_MARGINS })
     chart.priceScale('left', 0).applyOptions({ scaleMargins: MAIN_PRICE_MARGINS })
@@ -209,7 +224,7 @@ export function StrategyNavChart({ result }: Props) {
     if (view) chart.timeScale().setVisibleLogicalRange(view)
     else chart.timeScale().fitContent()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, showPosition, showBenchmark, result.run_id])
+  }, [rows, showPosition, showBenchmark, showRiskRatio, result.run_id])
 
   const hoverRow = hover != null && rows[hover] ? rows[hover] : null
 
@@ -242,14 +257,27 @@ export function StrategyNavChart({ result }: Props) {
             同期上证指数
           </button>
         )}
+        {hasRiskRatio && (
+          <button type="button" onClick={() => toggleLegend('风险度')} title="点击显示/隐藏"
+            className={`flex items-center gap-1.5 text-[10px] text-secondary cursor-pointer transition-opacity ${showRiskRatio ? 'opacity-100' : 'opacity-40'}`}>
+            <span className="w-3 h-0.5 rounded border-t border-dashed border-[#f97316]" />
+            风险度 (%)
+          </button>
+        )}
         {/* 悬停读数: 十字线所在日期各序列当前值 */}
         <span className="ml-auto flex items-center gap-3 font-mono text-[10px] text-muted">
           {hoverRow ? <>
             <span>{hoverRow.date}</span>
             <span className="text-[#3b82f6]">{moneyFmt.format(hoverRow.nav)}</span>
             {showBenchmark && hoverRow.benchmark != null && <span className="text-[#94a3b8]">{hoverRow.benchmark.toFixed(2)}点</span>}
+            {showRiskRatio && hoverRow.riskRatio != null && <span className="text-[#f97316]">风险 {hoverRow.riskRatio.toFixed(1)}%</span>}
             {showPosition && hoverRow.position != null && <span className="text-[#f59e0b]">{hoverRow.position.toFixed(0)}%</span>}
             {hoverRow.drawdown != null && <span className="text-[#f04438]">{hoverRow.drawdown.toFixed(1)}%</span>}
+            {hoverRow.events.length > 0 && (
+              <span className="rounded bg-amber-500/15 px-1 text-amber-500">
+                {hoverRow.events.map(e => (e === 'rollover' ? '换月' : e === 'forced_liquidation' ? '强平' : e)).join('/')}
+              </span>
+            )}
           </> : <span>滚轮缩放 · 拖动平移 · 悬停读数</span>}
         </span>
       </div>

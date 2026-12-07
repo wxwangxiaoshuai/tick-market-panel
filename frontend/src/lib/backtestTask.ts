@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from 'react'
-import type { BacktestPriceBasis, StrategyBacktestResult } from './api'
+import type {
+  BacktestPriceBasis,
+  FuturesBacktestParams,
+  FuturesMissingDataReport,
+  StrategyBacktestResult,
+} from './api'
 import type { DailySnapshotRef } from './engineJobTypes'
 import type { EntryFilters } from './entryFilterTypes'
 import { fetchRunningTask, reportTaskFinished, reportTaskRunning } from './taskRegistry'
@@ -30,6 +35,7 @@ export interface BacktestTask {
   result: StrategyBacktestResult | null
   progress: BacktestProgress | null
   error: string | null
+  missingData?: FuturesMissingDataReport | null
   /** 连接中断、正在有界重连中 (UI 显示"连接中断，重试中") */
   reconnecting: boolean
 }
@@ -97,12 +103,19 @@ async function connectSSE(url: string): Promise<void> {
     const probe = await fetch(url, { headers: { Accept: 'text/event-stream' } })
     if (!probe.ok) {
       let message = `回测请求失败 (${probe.status})`
+      let missingData: FuturesMissingDataReport | null = null
       try {
-        message = (await probe.json())?.detail ?? message
+        const body = await probe.json()
+        if (typeof body?.detail === 'string') {
+          message = body.detail
+        } else if (body?.detail && typeof body.detail === 'object') {
+          message = body.detail.message ?? message
+          missingData = body.detail.missing_data ?? null
+        }
       } catch { /* ignore */ }
       await probe.body?.cancel().catch(() => {})
       if (current?.id === id) {
-        current = { ...current, isPending: false, error: message, reconnecting: false }
+        current = { ...current, isPending: false, error: message, missingData, reconnecting: false }
         emit()
         finishTaskRegistry()
       }
@@ -144,10 +157,10 @@ async function connectSSE(url: string): Promise<void> {
     if (current?.id !== id) return
     try {
       const result = JSON.parse(e.data) as StrategyBacktestResult
-      current = { ...current, isPending: false, result, error: null, reconnecting: false }
+      current = { ...current, isPending: false, result, error: null, missingData: null, reconnecting: false }
       emit()
     } catch {
-      current = { ...current, isPending: false, error: '结果解析失败', reconnecting: false }
+      current = { ...current, isPending: false, error: '结果解析失败', missingData: null, reconnecting: false }
       emit()
     }
     es.close()
@@ -160,11 +173,13 @@ async function connectSSE(url: string): Promise<void> {
     // SSE error 事件: 有 data 说明是后端主动推送的错误/取消; 无 data 说明是连接断开
     if (e.data) {
       try {
-        const msg = JSON.parse(e.data)?.message ?? '回测出错'
-        current = { ...current, isPending: false, error: msg, reconnecting: false }
+        const parsed = JSON.parse(e.data)
+        const msg = parsed?.message ?? '回测出错'
+        const missingData = (parsed?.missing_data ?? null) as FuturesMissingDataReport | null
+        current = { ...current, isPending: false, error: msg, missingData, reconnecting: false }
         emit()
       } catch {
-        current = { ...current, isPending: false, error: '回测出错', reconnecting: false }
+        current = { ...current, isPending: false, error: '回测出错', missingData: null, reconnecting: false }
         emit()
       }
       es.close()
@@ -215,7 +230,7 @@ export function startBacktest(params: {
   overrides?: Record<string, any> | null
   mode?: 'position' | 'full'
   holding_days?: number
-  asset_type?: 'stock' | 'etf'
+  asset_type?: 'stock' | 'etf' | 'futures'
   minute_fill?: boolean
   price_basis?: BacktestPriceBasis
   snapshot?: DailySnapshotRef
@@ -224,7 +239,7 @@ export function startBacktest(params: {
   filter_data_version?: string
   /** 重跑标记。每次主动提交生成请求编号，预检、重连和取消共用同一编号。 */
   force?: boolean
-}): void {
+} & FuturesBacktestParams): void {
   // 关闭旧 SSE 连接 (断开不取消, 后端任务继续跑)
   if (eventSource) {
     eventSource.close()
@@ -233,9 +248,28 @@ export function startBacktest(params: {
   const id = ++taskSeq
   current = {
     id, snapshotId: params.snapshot?.snapshot_id, isPending: true,
-    result: null, progress: null, error: null, reconnecting: false,
+    result: null, progress: null, error: null, missingData: null, reconnecting: false,
   }
   emit()
+
+  const futuresQuery = params.asset_type === 'futures'
+    ? {
+        rollover_adjust: params.rollover_adjust ?? undefined,
+        roll_timing: params.roll_timing,
+        position_sizing_mode: params.position_sizing_mode,
+        fixed_lots: params.fixed_lots,
+        margin_pct_per_trade: params.margin_pct_per_trade,
+        notional_pct_per_trade: params.notional_pct_per_trade,
+        max_margin_ratio: params.max_margin_ratio,
+        slippage_ticks: params.slippage_ticks,
+        fee_multiplier: params.fee_multiplier,
+        lock_margin_mode: params.lock_margin_mode,
+        warning_ratio: params.warning_ratio,
+        force_close_ratio: params.force_close_ratio,
+        force_close_policy: params.force_close_policy,
+        expiry_close_days_before: params.expiry_close_days_before,
+      }
+    : {}
 
   const qs = buildQuery({
     strategy_id: params.strategy_id,
@@ -266,6 +300,7 @@ export function startBacktest(params: {
     filter_data_version: params.filter_data_version,
     request_id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${id}-${Math.random().toString(36).slice(2)}`,
     force: params.force ? 1 : undefined,
+    ...futuresQuery,
   })
 
   // 键上还挂着旧任务且新任务参数不同 (不同 job_key): 先取消旧任务, 否则它会
@@ -350,7 +385,7 @@ export function tryReconnect(): boolean {
       snapshotId = (JSON.parse(snapshot) as DailySnapshotRef | null)?.snapshot_id
     } catch { /* 服务端会返回快照标识无效 */ }
   }
-  current = { id, snapshotId, isPending: true, result: null, progress: null, error: null, reconnecting: false }
+  current = { id, snapshotId, isPending: true, result: null, progress: null, error: null, missingData: null, reconnecting: false }
   emit()
   connectSSE(`/api/backtest/strategy/stream?${qs}`)
   return true

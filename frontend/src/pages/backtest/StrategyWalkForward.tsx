@@ -71,6 +71,13 @@ function OosEquityChart({ curve }: { curve: { fold: number; date: string; value:
   )
 }
 
+import {
+  DEFAULT_FUTURES_FORM_STATE,
+  FuturesBacktestConfigSection,
+  type FuturesBacktestFormState,
+} from './components/FuturesBacktestConfigSection'
+import { FuturesMissingDataPanel } from './components/FuturesMetricsAndDiagnostics'
+
 export function StrategyWalkForward() {
   const task = useWalkForwardTask()
   const { data: stratData } = useQuery({ queryKey: QK.strategyList(), queryFn: () => api.strategyList() })
@@ -89,6 +96,14 @@ export function StrategyWalkForward() {
   const [testDays, setTestDays] = useState('63')
   const [stepDays, setStepDays] = useState('63')
   const [applying, setApplying] = useState(false)
+  const [futuresCfg, setFuturesCfg] = useState<FuturesBacktestFormState>(DEFAULT_FUTURES_FORM_STATE)
+  const [minuteFill, setMinuteFill] = useState(false)
+  const isFutures = (sweep.selected?.asset_types ?? []).includes('futures')
+    && !(sweep.selected?.asset_types ?? []).includes('stock')
+
+  useEffect(() => {
+    if (isFutures && mode === 'full') setMode('position')
+  }, [isFutures, mode])
 
   // 折预览: 运行前实时显示折数/窗口切分 (不回测)
   const foldPreview = useQuery({
@@ -124,7 +139,10 @@ export function StrategyWalkForward() {
       overrides: sweep.selected ? buildDefaultOverrides(sweep.selected) : undefined,
       start,
       end,
-      mode,
+      mode: isFutures ? 'position' : mode,
+      ...(isFutures
+        ? { asset_type: 'futures' as const, minute_fill: minuteFill, ...futuresCfg }
+        : {}),
     })
   }
 
@@ -219,11 +237,26 @@ export function StrategyWalkForward() {
 
         <div>
           <label className="mb-1.5 block text-xs font-medium text-secondary">模式</label>
-          <select value={mode} onChange={e => setMode(e.target.value as any)} className={INPUT_CLS}>
-            <option value="position">组合仓位</option>
-            <option value="full">全量独立</option>
+          <select
+            value={isFutures ? 'position' : mode}
+            onChange={e => setMode(e.target.value as any)}
+            className={INPUT_CLS}
+            disabled={isFutures}
+          >
+            <option value="position">{isFutures ? '期货保证金持仓 (position)' : '组合仓位'}</option>
+            {!isFutures && <option value="full">全量独立</option>}
           </select>
         </div>
+
+        {isFutures && (
+          <FuturesBacktestConfigSection
+            value={futuresCfg}
+            onChange={setFuturesCfg}
+            minuteFill={minuteFill}
+            onMinuteFillChange={setMinuteFill}
+            compact
+          />
+        )}
 
         <SweepParamList params={sweep.params} sweeps={sweep.sweeps} updateSweep={sweep.updateSweep} hiddenLabels={sweep.hiddenParamLabels} />
         <CombosHint show={!!sweep.strategyId} combos={sweep.combos} gridError={sweep.gridError} />
@@ -242,7 +275,11 @@ export function StrategyWalkForward() {
 
       {/* ── 结果面板 ── */}
       <div className="min-h-[300px] rounded-card border border-border bg-surface p-4">
-        {task?.error && (
+        {task?.missingData ? (
+          <div className="mb-3">
+            <FuturesMissingDataPanel report={task.missingData} />
+          </div>
+        ) : task?.error && (
           <div className="mb-3 rounded-input border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">{task.error}</div>
         )}
 
@@ -340,6 +377,13 @@ export function StrategyWalkForward() {
                     <th className="px-2 py-1.5 text-right">IS 目标</th>
                     <th className="px-2 py-1.5 text-right">OOS 目标</th>
                     <th className="px-2 py-1.5 text-right">OOS 收益</th>
+                    {result.folds.some(f => f.oos_stats?.max_risk_ratio != null) && (
+                      <>
+                        <th className="px-2 py-1.5 text-right">最高风险度</th>
+                        <th className="px-2 py-1.5 text-right">移仓成本</th>
+                        <th className="px-2 py-1.5 text-right">强平次数</th>
+                      </>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
@@ -348,6 +392,7 @@ export function StrategyWalkForward() {
                     const oos = f.oos_objective
                     // 用后端方向感知的退化标志 (min 类目标 oos<is 未必是退化)
                     const degraded = f.oos_degraded === true
+                    const showFuturesCols = result.folds.some(item => item.oos_stats?.max_risk_ratio != null)
                     return (
                       <tr key={f.index} className="border-b border-border/40 hover:bg-elevated/50">
                         <td className="px-2 py-1.5 text-secondary">{f.index + 1}</td>
@@ -362,6 +407,23 @@ export function StrategyWalkForward() {
                         <td className="px-2 py-1.5 text-right">
                           {f.oos_stats?.total_return != null ? fmtPct(f.oos_stats.total_return) : '—'}
                         </td>
+                        {showFuturesCols && (
+                          <>
+                            <td className="mono px-2 py-1.5 text-right">
+                              {f.oos_stats?.max_risk_ratio != null
+                                ? `${(Number(f.oos_stats.max_risk_ratio) * 100).toFixed(1)}%`
+                                : '—'}
+                            </td>
+                            <td className="mono px-2 py-1.5 text-right">
+                              {f.oos_stats?.rollover_cost != null
+                                ? `¥${Number(f.oos_stats.rollover_cost).toFixed(0)}`
+                                : '—'}
+                            </td>
+                            <td className="mono px-2 py-1.5 text-right">
+                              {f.oos_stats?.forced_liquidation_count ?? '—'}
+                            </td>
+                          </>
+                        )}
                       </tr>
                     )
                   })}

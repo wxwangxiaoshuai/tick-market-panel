@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN" data-generated-by="my-render-design-html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>期货多空保证金回测引擎与前端适配（F6）技术方案</title>
+  <link rel="stylesheet" href="../../_design/review-base.css">
+  <link rel="stylesheet" href="../../_design/project-theme.css">
+  <script defer src="../../_design/review-runtime.js"></script>
+</head>
+<body data-layout="sidebar">
+  <header class="doc-topbar">
+    <div class="brand-id">
+      <img src="../../../frontend/public/favicon.svg" alt="" width="20" height="20">
+      <span>Tick Stock Panel · 技术方案审阅</span>
+    </div>
+    <div class="topbar-right">
+      <nav class="doc-nav" data-toc aria-label="章节导航">
+        <a href="#arch">原则与架构</a>
+        <a href="#data">数据结构与契约</a>
+        <a href="#flow">核心数据流</a>
+        <a href="#modules">模块抽象与决策</a>
+        <a href="#code">变更清单与核心代码</a>
+        <a href="#summary">方案小结</a>
+      </nav>
+    </div>
+  </header>
+  <div class="doc-shell">
+    <main id="main-content">
+      <section class="hero" aria-labelledby="doc-title">
+        <div>
+          <h1 id="doc-title">期货多空保证金回测引擎与前端适配（F6）</h1>
+          <p class="hero-lead">构建独立隔离的期货多空保证金回测引擎，复用 F5 账务内核，实现 888 主连复权信号与真实交割合约原始价撮合严格分离、换月合并决策、夜盘分钟回放、参数优化/WFO 与前端全量适配，同时保持 A 股既有回测零回归。</p>
+        </div>
+        <figure class="hero-graphic">
+          <div class="svg-stage">
+            <svg viewBox="0 0 560 220" width="100%" height="auto" role="img" aria-label="信号层、撮合层与 F5 账务内核三层隔离架构图">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M0,1 L9,5 L0,9 z" fill="var(--doc-brand)"/>
+                </marker>
+              </defs>
+              <!-- Signal Layer -->
+              <rect x="16" y="22" width="160" height="72" rx="10" fill="var(--doc-surface, transparent)" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="96" y="48" text-anchor="middle" font-size="13" font-weight="600" fill="var(--doc-text)">信号层 (888 主连)</text>
+              <text x="96" y="68" text-anchor="middle" font-size="11" fill="var(--doc-muted, var(--doc-text))">后复权连续序列 + 指标</text>
+              <text x="96" y="84" text-anchor="middle" font-size="10.5" fill="var(--doc-muted, var(--doc-text))">四向多空信号 (T 日收盘)</text>
+
+              <!-- Preflight Gate -->
+              <rect x="16" y="126" width="160" height="72" rx="10" fill="var(--doc-surface, transparent)" stroke="var(--doc-border, currentColor)" stroke-width="1.4" stroke-dasharray="4 3"/>
+              <text x="96" y="152" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--doc-text)">Fail-Closed 预检</text>
+              <text x="96" y="170" text-anchor="middle" font-size="10.5" fill="var(--doc-muted, var(--doc-text))">拦截 999 / 检规格 / 换月表</text>
+              <text x="96" y="186" text-anchor="middle" font-size="10.5" fill="var(--doc-muted, var(--doc-text))">底层合约 raw 日K &amp; 分钟覆盖</text>
+
+              <!-- Simulator Core -->
+              <rect x="212" y="22" width="164" height="176" rx="12" fill="var(--doc-surface, transparent)" stroke="var(--doc-brand)" stroke-width="2"/>
+              <text x="294" y="48" text-anchor="middle" font-size="13.5" font-weight="700" fill="var(--doc-brand)">FuturesSimulator</text>
+              <text x="294" y="70" text-anchor="middle" font-size="11" fill="var(--doc-text)">真实交割合约 raw 价撮合</text>
+              <line x1="228" y1="82" x2="360" y2="82" stroke="var(--doc-border, currentColor)" stroke-opacity="0.35"/>
+              <text x="294" y="102" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">T+1 开盘强平 &amp; 封板顺延</text>
+              <text x="294" y="120" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">换月与同日信号三态合并</text>
+              <text x="294" y="138" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">涨跌停拒单 &amp; 标的价格止盈止损</text>
+              <text x="294" y="156" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">夜盘 21:00–02:30 墙钟回放</text>
+              <text x="294" y="178" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--doc-brand)">完全隔离 A 股 LegacySimulator</text>
+
+              <!-- F5 Accounting Kernel -->
+              <rect x="410" y="22" width="134" height="176" rx="10" fill="var(--doc-surface, transparent)" stroke="var(--doc-brand)" stroke-width="1.6"/>
+              <text x="477" y="48" text-anchor="middle" font-size="12.5" font-weight="600" fill="var(--doc-text)">F5 账务内核</text>
+              <text x="477" y="66" text-anchor="middle" font-size="10.5" fill="var(--doc-muted, var(--doc-text))">accounting.py</text>
+              <line x1="424" y1="78" x2="530" y2="78" stroke="var(--doc-border, currentColor)" stroke-opacity="0.35"/>
+              <text x="477" y="98" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">双向今/昨仓拆分</text>
+              <text x="477" y="116" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">平今/平昨差异费率</text>
+              <text x="477" y="134" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">Decimal 跳数滑点</text>
+              <text x="477" y="152" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">单边大边保证金</text>
+              <text x="477" y="170" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">settle_day 逐日盯市</text>
+              <text x="477" y="186" text-anchor="middle" font-size="10.5" fill="var(--doc-text)">plan_force_liquidation</text>
+
+              <!-- Arrows -->
+              <line x1="176" y1="58" x2="210" y2="58" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="176" y1="162" x2="210" y2="162" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+              <line x1="376" y1="110" x2="408" y2="110" stroke="var(--doc-brand)" stroke-width="1.6" marker-end="url(#arr)"/>
+            </svg>
+          </div>
+          <figcaption>信号层、Fail-Closed 预检、独立期货撮合器与 F5 账务内核的职责隔离</figcaption>
+        </figure>
+      </section>
+
+      <div class="sections-flow">
+        <section id="arch">
+          <h2><span data-icon="architecture" aria-hidden="true"></span>设计原则与整体架构</h2>
+          <ul>
+            <li><strong>物理隔离，零侵入 A 股</strong>：期货回测全部收敛于新增模块 <code>backend/app/backtest/futures_simulator.py</code>，经 <code>StrategyBacktestService._run()</code> 按 <code>asset_type == "futures"</code> 路由，不向 Tivelo <code>LegacySimulator</code> 写入任何期货分支。</li>
+            <li><strong>单一账务真源</strong>：双向持仓、今/昨仓拆分、差异费率、<code>Decimal</code> 对齐 tick 滑点、单边大边/双边全额保证金、强平计划与逐日盯市全部调用 F5 <code>FuturesAccount</code>，杜绝第二套账务公式。</li>
+            <li><strong>严格防未来函数</strong>：888 主连复权序列仅用于信号层，撮合与盯市仅使用真实交割合约 raw 价格；日线信号默认 <code>open_t+1</code>；盘后 <code>settle_day</code> 触发强平线登记至次交易日开盘执行（避免触发 F5 <code>STALE_TRADE_DATE</code>）；分钟回测的日线窗口严格截止 <code>T-1</code>，夜盘 <code>00:00–02:30</code> 保持北京墙钟时间。</li>
+            <li><strong>Fail-Closed 数据完整性</strong>：缺失核心规格、换月表、底层真实交割合约 raw 日K或目标窗口分钟分区时一律拒跑并返回结构化 <code>missing_data</code> 诊断报告，不静默降级。</li>
+          </ul>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>F6 期货回测前后端整体调用链与基座复用关系</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>flowchart TB
+    accTitle: F6 期货回测整体架构图
+    subgraph FE["前端 (React + TanStack Query)"]
+        SB["StrategyBacktest.tsx\n+ FuturesBacktestConfigSection\n+ FuturesMetricsAndDiagnostics"]
+        OPT_UI["StrategyOptimizer.tsx /\nStrategyWalkForward.tsx"]
+        NAV["StrategyNavChart.tsx\n(风险度与保证金副轴)"]
+        BT_TASK["backtestTask.ts\n(SSE + missing_data)"]
+    end
+
+    subgraph API["API &amp; Worker 层"]
+        API_BT["api/backtest.py\n(/strategy, /optimize-robust, /walkforward)"]
+        WORKER["backtest/worker.py\n(spawn 子进程 + missing_data 透传)"]
+        CAND["backtest/candidates.py\n(候选白名单扩展)"]
+    end
+
+    subgraph CORE["回测编排与撮合层"]
+        SVC["StrategyBacktestService._run()\n按 asset_type==futures 路由"]
+        OPT_SVC["StrategyOptimizer /\nRobustOptimizeService /\nWalkForwardService"]
+        ENGINE["BacktestEngine.simulate_futures()"]
+        FSIM["【新增】futures_simulator.py\nPreflight + 信号隔离 + 日/分钟撮合 + 指标"]
+    end
+
+    subgraph REUSE["复用基座 (F1 / F4 / F5)"]
+        ACC["F5: futures/accounting.py"]
+        ROLL["F1: futures/rollover.py &amp; specs.py"]
+        SCON["F4: futures/strategy_contract.py"]
+        REPO["KlineRepository (Parquet / DuckDB)"]
+    end
+
+    SB &amp; OPT_UI --&gt; BT_TASK --&gt; API_BT --&gt; WORKER
+    SB --&gt; NAV
+    WORKER --&gt; SVC &amp; OPT_SVC
+    OPT_SVC --&gt; SVC
+    SVC --&gt; ENGINE --&gt; FSIM
+    FSIM --&gt; ACC &amp; ROLL &amp; SCON &amp; REPO
+    API_BT --&gt; CAND</pre></details>
+          </figure>
+        </section>
+
+        <section id="data">
+          <h2><span data-icon="database" aria-hidden="true"></span>数据结构与接口契约</h2>
+          <p>本次不修改任何已有 Parquet 表结构，直接复用 F1 的 <code>futures_instruments</code>、<code>futures_rollover</code>、<code>kline_futures_daily</code> 与 <code>kline_futures_minute</code>。在 <code>StrategyBacktestConfig</code> 中以扁平可选字段追加期货配置（全具向后兼容默认值），并扩展 <code>StrategyBacktestResult</code> 的 <code>futures_metrics</code> 与 <code>missing_data</code> 字段。</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>配置/结果字段</th><th>类型</th><th>默认值 / 约束</th><th>业务含义</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code>rollover_adjust</code></td><td><code>back_diff | back_ratio | raw | None</code></td><td><code>None</code>（取策略默认 <code>back_diff</code>）</td><td>888 主连信号层后复权方式</td></tr>
+                <tr><td><code>roll_timing</code></td><td><code>roll_open | roll_close</code></td><td><code>roll_open</code></td><td>主连换月移仓时点（分钟级取首/末根有效分钟）</td></tr>
+                <tr><td><code>position_sizing_mode</code></td><td><code>margin_pct | fixed_lots | notional_pct</code></td><td><code>margin_pct</code></td><td>期货开仓手数计算范式（含 <code>fixed_lots</code> / <code>margin_pct_per_trade</code> / <code>notional_pct_per_trade</code> / <code>max_margin_ratio</code>）</td></tr>
+                <tr><td><code>slippage_ticks</code> / <code>fee_multiplier</code></td><td><code>int</code> / <code>float</code></td><td><code>1</code> / <code>1.0</code></td><td>方向性 <code>price_tick</code> 跳数滑点 / 维表手续费倍数（对齐 F5）</td></tr>
+                <tr><td><code>lock_margin_mode</code></td><td><code>max_side | both_sides</code></td><td><code>max_side</code></td><td>单边大边 / 双边全额锁仓保证金模式</td></tr>
+                <tr><td><code>warning_ratio</code> / <code>force_close_ratio</code></td><td><code>float</code> / <code>float</code></td><td><code>0.80</code> / <code>1.00</code></td><td>预警减仓目标与强平触发风险度（<code>force &gt;= warning</code>）</td></tr>
+                <tr><td><code>force_close_policy</code></td><td><code>auto_reduce | stop_on_liquidation</code></td><td><code>auto_reduce</code></td><td>强平自动减仓继续 / 爆仓全平终止</td></tr>
+                <tr><td><code>expiry_close_days_before</code></td><td><code>int</code></td><td><code>0</code></td><td>具体交割合约提前强平交易日数</td></tr>
+                <tr><td><code>futures_metrics</code>（结果）</td><td><code>dict | None</code></td><td><code>None</code></td><td>最高风险度、多空盈亏/胜率、移仓次数与成本、平今费占比、结算价降级天数、拒单计数</td></tr>
+                <tr><td><code>missing_data</code>（错误诊断）</td><td><code>dict | None</code></td><td><code>None</code></td><td><code>invalid_symbols</code> / <code>missing_specs</code> / <code>missing_rollover</code> / <code>missing_daily_bars</code> / <code>missing_minute_bars</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p><strong>兼容与隔离约束</strong>：期货单次回测、稳健优化与 WFO 仅支持 <code>mode="position"</code>，传入 <code>mode="full"</code> 时接口层直接 fail-closed 返回 HTTP 400；A 股请求不传期货字段时，<code>job_key</code> 与回测路径 100% 保持原样。</p>
+        </section>
+
+        <section id="flow">
+          <h2><span data-icon="flow" aria-hidden="true"></span>核心数据流与状态机</h2>
+          <figure class="diagram-card" data-diagram>
+            <div class="diagram-output" tabindex="0" hidden></div>
+            <figcaption>期货回测请求预检、日线/分钟撮合循环与盘后盯市时序</figcaption>
+            <details><summary>查看图源</summary><pre data-mermaid>sequenceDiagram
+    accTitle: 期货回测核心执行时序
+    participant U as 前端回测页
+    participant API as api/backtest.py
+    participant W as worker.py (spawn)
+    participant FS as FuturesSimulator
+    participant ACC as F5 FuturesAccount
+    participant REPO as KlineRepository
+
+    U-&gt;&gt;API: GET /api/backtest/strategy/stream (asset_type=futures)
+    API-&gt;&gt;W: run_worker_task("backtest", cfg)
+    W-&gt;&gt;FS: preflight_futures_backtest(repo, cfg, strategy)
+    FS-&gt;&gt;REPO: 读 specs / rollover / raw 日K / 分钟分区
+    alt 标的非法(999)或数据缺失
+        FS--&gt;&gt;W: raise FuturesMissingDataError(missing_data)
+        W--&gt;&gt;API: error + missing_data
+        API--&gt;&gt;U: SSE event: error {message, missing_data}
+    else 预检通过
+        FS-&gt;&gt;FS: 信号层复权计算 + normalize_futures_signals
+        loop 每个交易日 t (或北京墙钟分钟回放)
+            FS-&gt;&gt;ACC: T-1 待执行强平 (T 日开盘价 / 封板顺延)
+            FS-&gt;&gt;ACC: 换月与同日信号合并决策 + raw 价撮合
+            FS-&gt;&gt;ACC: 标的价格止损/止盈 + 合约到期强平
+            FS-&gt;&gt;ACC: 盘后 settle_day (缺失结算价降级 close) + assess_risk
+            Note over FS,ACC: 风险度达强平线 -&gt; 登记 pending_force_close 至 T+1 开盘
+        end
+        FS--&gt;&gt;W: StrategyBacktestResult (+ futures_metrics)
+        W--&gt;&gt;API: done
+        API--&gt;&gt;U: SSE event: done {result}
+    end</pre></details>
+          </figure>
+        </section>
+
+        <section id="modules">
+          <h2><span data-icon="module" aria-hidden="true"></span>模块抽象与关键取舍</h2>
+          <ul>
+            <li><strong>单模块撮合器（<code>futures_simulator.py</code>）</strong>：内聚 Preflight、换月排程、日线撮合、分钟回放与指标汇总，减少跨文件协调成本；通过 <code>BacktestEngine.simulate_futures()</code> 对外暴露。</li>
+            <li><strong>共享数据准备（<code>PreparedFuturesData</code>）</strong>：优化器与 WFO 在全区间仅执行一次 fail-closed 预检并构建不可变只读数据，缓存指纹纳入 <code>asset_type</code>、复权方式、规格与换月表文件 <code>(mtime_ns, size)</code> 及期货参数，杜绝跨模式串缓存与重复扫盘。</li>
+            <li><strong>换月与同日信号三态合并</strong>：换月日若同日平仓则仅平旧主力；若同日反手则平旧主力并直接在新主力开反手；无平仓/反手信号才执行平旧开新（<code>exit_reason="rollover"</code>），避免无意义的当日开平高额平今损耗。</li>
+            <li><strong>前端独立子组件拆分</strong>：新增 <code>FuturesBacktestConfigSection.tsx</code> 与 <code>FuturesMetricsAndDiagnostics.tsx</code>，避免继续膨胀 3500+ 行的 <code>StrategyBacktest.tsx</code>，并让优化/WFO 页直接复用缺失数据诊断面板。</li>
+          </ul>
+        </section>
+
+        <section id="code">
+          <h2><span data-icon="code" aria-hidden="true"></span>变更文件清单与核心代码</h2>
+          <pre><code class="language-diff">+ backend/app/backtest/futures_simulator.py        # 期货 fail-closed 预检、换月排程、日/分钟撮合与 futures_metrics
+! backend/app/backtest/strategy.py                 # StrategyBacktestConfig/Result 扩展、futures 路由与分钟守卫放行
+! backend/app/backtest/engine.py                   # BacktestEngine.simulate_futures() 包装入口
+! backend/app/backtest/optimizer.py                # 期货 PreparedFuturesData 一次预检复用与 mode=full 拦截
+! backend/app/backtest/robust_optimizer.py         # 稳健优化期货分段复用与风控指标汇总
+! backend/app/backtest/walkforward.py              # WFO 期货全区间共享准备、单折切片与风控指标
+! backend/app/backtest/worker.py                   # 透传 FuturesMissingDataError 的 missing_data 结构
+! backend/app/backtest/candidates.py               # 策略候选白名单追加期货配置与风控指标字段
+! backend/app/api/backtest.py                      # 流式回测/优化/WFO 期货参数透传、job_key 隔离与 SSE missing_data
+! frontend/src/lib/api.ts                          # FuturesMetrics / FuturesMissingDataReport 类型扩展
+! frontend/src/lib/backtestTask.ts                 # 透传期货参数并解析 HTTP 400 / SSE error 的 missing_data
+! frontend/src/lib/queryKeys.ts                    # 资产切换查询缓存隔离
+! frontend/src/pages/backtest/researchCandidates.ts # 候选方案保存与载入复测还原期货参数
++ frontend/src/pages/backtest/components/FuturesBacktestConfigSection.tsx
++ frontend/src/pages/backtest/components/FuturesMetricsAndDiagnostics.tsx
+! frontend/src/pages/backtest/charts/StrategyNavChart.tsx # 风险度副轴与换月/强平事件标注
+! frontend/src/pages/backtest/StrategyBacktest.tsx        # 期货配置态切换、指标栏、诊断面板与多空交易明细
+! frontend/src/pages/backtest/StrategyOptimizer.tsx       # 稳健优化期货参数折叠区与风控列
+! frontend/src/pages/backtest/StrategyWalkForward.tsx     # WFO 期货参数折叠区与风控列</code></pre>
+
+          <div class="code-tabs" data-tabs>
+            <div class="code-tab-bar" role="tablist">
+              <button type="button" role="tab" aria-selected="true" data-tab="sim">拟议代码：日线撮合状态机</button>
+              <button type="button" role="tab" aria-selected="false" data-tab="sizing">拟议代码：仓位与涨跌停校验</button>
+              <button type="button" role="tab" aria-selected="false" data-tab="api">拟议代码：API / SSE 透传</button>
+            </div>
+            <div class="code-tab-panel" data-panel="sim">
+              <pre><code class="language-python"># backend/app/backtest/futures_simulator.py (拟议代码示意)
+for idx, t in enumerate(dates):
+    # 1) 执行 T-1 盘后触发的待强平（T 日开盘价，防未来函数 &amp; 避开 F5 STALE_TRADE_DATE）
+    if pending_force_close:
+        pending_force_close, did_liquidate = self._execute_pending_force_close(...)
+        if did_liquidate:
+            liquidated, liquidation_date = True, t
+            self._record_daily_snapshot(..., is_terminal=True)
+            break
+
+    # 2) 开盘阶段：换月与同日信号三态合并（仅平旧 / 平旧开反手 / 平旧开同向新）
+    open_signals = signals_by_date.get(dates[idx - 1], {}) if (idx &gt; 0 and config.entry_fill == "open_t+1") else {}
+    if config.roll_timing == "roll_open" or pending_rollovers:
+        consumed = self._process_rollovers_with_signal_merge(..., open_signals)
+    if open_signals:
+        self._execute_signals(..., skip_symbols=consumed)
+
+    # 3) 盘中标的价格止损 / 止盈 / 移动止盈（同日双触时止损优先）
+    self._check_intraday_stops(...)
+
+    # 4) 收盘阶段：具体交割合约到期强平 + max_hold_days + roll_close + close_t 信号
+    self._check_contract_expiry_and_max_hold(...)
+    ...
+
+    # 5) 盘后逐日盯市（F5 settle_day，缺失结算价降级 close 并累加 close_fallback_days）
+    risk = self._settle_and_record_day(account, prepared, t, equity_curve, counters, day_events)
+    if risk.is_force_close or risk.is_bankrupt:
+        if idx &lt; len(dates) - 1:
+            pending_force_close = True</code></pre>
+            </div>
+            <div class="code-tab-panel" data-panel="sizing" hidden>
+              <pre><code class="language-python"># backend/app/backtest/futures_simulator.py (拟议代码示意)
+def _calc_target_lots(*, config, spec, raw_price, dynamic_equity, used_margin, available_cash) -&gt; int:
+    unit_notional = raw_price * float(spec.multiplier)
+    unit_margin = unit_notional * float(spec.margin_ratio)
+    if config.position_sizing_mode == "fixed_lots":
+        desired = int(config.fixed_lots)
+    elif config.position_sizing_mode == "margin_pct":
+        desired = math.floor((dynamic_equity * float(config.margin_pct_per_trade)) / unit_margin)
+    else:
+        desired = math.floor((dynamic_equity * float(config.notional_pct_per_trade)) / unit_notional)
+    max_margin_budget = max(0.0, dynamic_equity * float(config.max_margin_ratio) - used_margin)
+    cap_by_margin = math.floor(min(max_margin_budget, available_cash) / unit_margin)
+    return max(0, min(desired, cap_by_margin))</code></pre>
+            </div>
+            <div class="code-tab-panel" data-panel="api" hidden>
+              <pre><code class="language-python"># backend/app/api/backtest.py (拟议代码示意)
+# 1) job_key 仅在期货态追加期货配置指纹，A 股 job_key 零变化
+if asset_type == "futures":
+    raw += "|futures=" + json.dumps(futures_kwargs, sort_keys=True)
+
+# 2) 期货模式边界守卫
+if asset_type == "futures" and mode == "full":
+    raise HTTPException(400, detail="期货回测仅支持保证金持仓模式 (mode='position')")
+
+# 3) SSE error 事件透传结构化 missing_data 供前端渲染诊断面板
+elif error:
+    err_payload = {"message": error}
+    if missing_data:
+        err_payload["missing_data"] = missing_data
+    yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False, default=str)}\n\n"</code></pre>
+            </div>
+          </div>
+        </section>
+
+        <section id="summary">
+          <h2><span data-icon="summary" aria-hidden="true"></span>方案小结</h2>
+          <p>本方案以独立模块 <code>futures_simulator.py</code> 承接中国期货多空保证金回测全链路，100% 复用 F5 账务内核与 F1/F4 数据及信号基座，通过严格的 fail-closed 预检、信号/撮合分离、换月合并决策、次日开盘强平与共享只读准备，在不触碰 A 股 <code>LegacySimulator</code> 的前提下一次性打通日线、夜盘分钟、稳健优化、WFO 与前端回测页全量适配。</p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

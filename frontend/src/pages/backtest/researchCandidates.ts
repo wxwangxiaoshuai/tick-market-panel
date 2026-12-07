@@ -17,6 +17,10 @@ const STRATEGY_CONFIG_FIELDS = [
   'slippage_bps', 'max_positions', 'max_exposure_pct', 'initial_capital',
   'position_sizing', 'mode', 'holding_days', 'asset_type', 'minute_fill',
   'regime_filter', 'price_basis', 'entry_filters', 'filter_data_version',
+  'rollover_adjust', 'roll_timing', 'position_sizing_mode', 'fixed_lots',
+  'margin_pct_per_trade', 'notional_pct_per_trade', 'max_margin_ratio',
+  'slippage_ticks', 'fee_multiplier', 'lock_margin_mode', 'warning_ratio',
+  'force_close_ratio', 'force_close_policy', 'expiry_close_days_before',
 ] as const
 
 function pickConfig(source: Record<string, any>, fields: readonly string[]) {
@@ -101,6 +105,16 @@ export function strategyResultCandidate(result: StrategyBacktestResult): Researc
       avg_return: stats.avg_return ?? null,
       median_return: stats.median_return ?? null,
       elapsed_ms: result.elapsed_ms,
+      ...(result.futures_metrics
+        ? {
+            max_risk_ratio: result.futures_metrics.max_risk_ratio ?? null,
+            rollover_count: result.futures_metrics.rollover_count ?? null,
+            rollover_cost: result.futures_metrics.rollover_cost ?? null,
+            close_today_fee_ratio: result.futures_metrics.close_today_fee_ratio ?? null,
+            forced_liquidation_count: result.futures_metrics.forced_liquidation_count ?? null,
+            liquidated: result.futures_metrics.liquidated ? 1 : 0,
+          }
+        : {}),
     },
     data_as_of: String(result.config.end || '') || null,
   }

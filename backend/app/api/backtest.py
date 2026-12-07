@@ -8,7 +8,7 @@ import threading
 import weakref
 from dataclasses import asdict
 from datetime import date, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -379,6 +379,21 @@ class StrategyBacktestRequest(BaseModel):
     snapshot: DailySnapshotRef | None = None
     entry_filters: EntryFilters | None = None
     filter_data_version: Digest | None = None
+    # 期货专属参数 (仅 asset_type == "futures" 生效)
+    rollover_adjust: Literal["back_diff", "back_ratio", "raw"] | None = None
+    roll_timing: Literal["roll_open", "roll_close"] = "roll_open"
+    position_sizing_mode: Literal["margin_pct", "fixed_lots", "notional_pct"] = "margin_pct"
+    fixed_lots: int = 1
+    margin_pct_per_trade: float = 0.20
+    notional_pct_per_trade: float = 0.50
+    max_margin_ratio: float = 0.80
+    slippage_ticks: int = 1
+    fee_multiplier: float = 1.0
+    lock_margin_mode: Literal["max_side", "both_sides"] = "max_side"
+    warning_ratio: float = 0.80
+    force_close_ratio: float = 1.00
+    force_close_policy: Literal["auto_reduce", "stop_on_liquidation"] = "auto_reduce"
+    expiry_close_days_before: int = 0
 
 
 def _guard_minute_strategy_backtest(
@@ -440,6 +455,8 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
                 status_code=400,
                 detail=f"仓位策略不存在或不可用: {req.position_policy!r}",
             )
+    if req.asset_type == "futures" and req.mode == "full":
+        raise HTTPException(400, detail="期货回测仅支持保证金持仓模式 (mode='position')")
     cfg = StrategyBacktestConfig(
         strategy_id=req.strategy_id,
         symbols=req.symbols if req.symbols else None,
@@ -469,6 +486,20 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         snapshot=req.snapshot,
         entry_filters=req.entry_filters,
         filter_data_version=req.filter_data_version,
+        rollover_adjust=req.rollover_adjust,
+        roll_timing=req.roll_timing,
+        position_sizing_mode=req.position_sizing_mode,
+        fixed_lots=req.fixed_lots,
+        margin_pct_per_trade=req.margin_pct_per_trade,
+        notional_pct_per_trade=req.notional_pct_per_trade,
+        max_margin_ratio=req.max_margin_ratio,
+        slippage_ticks=req.slippage_ticks,
+        fee_multiplier=req.fee_multiplier,
+        lock_margin_mode=req.lock_margin_mode,
+        warning_ratio=req.warning_ratio,
+        force_close_ratio=req.force_close_ratio,
+        force_close_policy=req.force_close_policy,
+        expiry_close_days_before=req.expiry_close_days_before,
     )
     task = make_worker_task("backtest", settings.data_dir, cfg)
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
@@ -481,7 +512,20 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         except BacktestWorkerError as exc:
             if exc.code == "SNAPSHOT_UNAVAILABLE":
                 raise HTTPException(409, str(exc)) from exc
+            if exc.code == "FUTURES_MISSING_DATA":
+                raise HTTPException(
+                    400,
+                    detail={"message": str(exc), "missing_data": exc.missing_data},
+                ) from exc
             raise
+        if isinstance(result, dict) and result.get("missing_data"):
+            raise HTTPException(
+                400,
+                detail={
+                    "message": result.get("error") or "回测中止：缺少必要的期货历史数据",
+                    "missing_data": result["missing_data"],
+                },
+            )
         return _stamp_daily_data(result, {} if req.snapshot else None)
 
 
@@ -518,7 +562,7 @@ def strategy_run_evidence(run_id: str):
 
 class _BacktestJob:
     """单个回测任务的状态, 存模块级供重连使用。"""
-    __slots__ = ("key", "cancel_event", "progress", "result", "error", "done", "finish_ts",
+    __slots__ = ("key", "cancel_event", "progress", "result", "error", "missing_data", "done", "finish_ts",
                  "daily_data_revisions", "started", "expiry_timer", "__weakref__")
 
     def __init__(self, key: str, *, pinned_daily: bool = False):
@@ -527,6 +571,7 @@ class _BacktestJob:
         self.progress: list[dict] = []   # 进度历史 (新连接可回放)
         self.result = None               # 完成后的结果
         self.error: str | None = None
+        self.missing_data: dict | None = None
         self.done = False
         self.started = False
         self.expiry_timer = None
@@ -617,7 +662,13 @@ def _start_job_thread(job: _BacktestJob, target) -> None:
         _finish_job(job, error="无法启动计算任务，请稍后重试")
 
 
-def _finish_job(job: _BacktestJob, *, result=None, error: str | None = None) -> None:
+def _finish_job(
+    job: _BacktestJob,
+    *,
+    result=None,
+    error: str | None = None,
+    missing_data: dict | None = None,
+) -> None:
     """Publish the terminal state and proactively drop the reconnect entry after TTL."""
     finished_at = time.time()
     if result is not None and job.daily_data_revisions and job.daily_data_revisions != _daily_data_revisions():
@@ -626,6 +677,7 @@ def _finish_job(job: _BacktestJob, *, result=None, error: str | None = None) -> 
     with _jobs_lock:
         job.result = result
         job.error = error
+        job.missing_data = missing_data
         job.done = True
         job.finish_ts = finished_at
     workload.record("backtest.task", "failed" if error else "completed")
@@ -669,6 +721,7 @@ def _make_job_key(
     entry_filters: str | None = None,
     filter_data_version: str | None = None,
     request_id: str | None = None,
+    futures_kwargs: dict | None = None,
 ) -> str:
     raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{regime_filter}|{position_policy}|{position_policy_params}|force={force}"
     if price_basis != "qfq":
@@ -677,6 +730,11 @@ def _make_job_key(
         raw += f"|snapshot={snapshot}"
     if entry_filters or filter_data_version or request_id:
         raw += "|" + json.dumps([entry_filters, filter_data_version, request_id])
+    if asset_type == "futures":
+        from app.backtest.futures_simulator import futures_metadata_fingerprint
+
+        meta_fp = futures_metadata_fingerprint(settings.data_dir)
+        raw += "|futures=" + json.dumps(futures_kwargs or {}, sort_keys=True, default=str) + f"|meta={meta_fp}"
     return hashlib.md5(raw.encode()).hexdigest()[:12]
 
 
@@ -713,6 +771,21 @@ async def strategy_stream(
     entry_filters: str | None = None,
     filter_data_version: Digest | None = None,
     request_id: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_-]{1,80}$")] = None,
+    # 期货专属参数
+    rollover_adjust: Literal["back_diff", "back_ratio", "raw"] | None = None,
+    roll_timing: Literal["roll_open", "roll_close"] = "roll_open",
+    position_sizing_mode: Literal["margin_pct", "fixed_lots", "notional_pct"] = "margin_pct",
+    fixed_lots: int = 1,
+    margin_pct_per_trade: float = 0.20,
+    notional_pct_per_trade: float = 0.50,
+    max_margin_ratio: float = 0.80,
+    slippage_ticks: int = 1,
+    fee_multiplier: float = 1.0,
+    lock_margin_mode: Literal["max_side", "both_sides"] = "max_side",
+    warning_ratio: float = 0.80,
+    force_close_ratio: float = 1.00,
+    force_close_policy: Literal["auto_reduce", "stop_on_liquidation"] = "auto_reduce",
+    expiry_close_days_before: int = 0,
 ):
     """SSE 流式策略回测: 实时推送进度, 完成后推送结果, 支持重连 (刷新/切页后恢复)。
 
@@ -759,6 +832,30 @@ async def strategy_stream(
         if days > BACKTEST_MAX_SERVER_DAYS:
             guard_violated = True
 
+    if asset_type == "futures" and mode == "full":
+        raise HTTPException(status_code=400, detail="期货回测仅支持保证金持仓模式 (mode='position')")
+
+    futures_kwargs = (
+        {
+            "rollover_adjust": rollover_adjust,
+            "roll_timing": roll_timing,
+            "position_sizing_mode": position_sizing_mode,
+            "fixed_lots": int(fixed_lots),
+            "margin_pct_per_trade": float(margin_pct_per_trade),
+            "notional_pct_per_trade": float(notional_pct_per_trade),
+            "max_margin_ratio": float(max_margin_ratio),
+            "slippage_ticks": int(slippage_ticks),
+            "fee_multiplier": float(fee_multiplier),
+            "lock_margin_mode": lock_margin_mode,
+            "warning_ratio": float(warning_ratio),
+            "force_close_ratio": float(force_close_ratio),
+            "force_close_policy": force_close_policy,
+            "expiry_close_days_before": int(expiry_close_days_before),
+        }
+        if asset_type == "futures"
+        else None
+    )
+
     job_key = _make_job_key(
         strategy_id, symbols, start, end,
         matching, entry_fill, exit_fill,
@@ -777,6 +874,7 @@ async def strategy_stream(
         entry_filters=entry_filters,
         filter_data_version=filter_data_version,
         request_id=request_id,
+        futures_kwargs=futures_kwargs,
     )
 
     _cleanup_stale_jobs()
@@ -798,8 +896,8 @@ async def strategy_stream(
             yield f"event: error\ndata: {json.dumps({'message': BACKTEST_SERVER_GUARD_MESSAGE}, ensure_ascii=False)}\n\n"
             return
 
-        # 分钟K精确回测: Pro+ 门控 + 数据范围检查
-        if minute_fill:
+        # 分钟K精确回测: Pro+ 门控 + 数据范围检查 (仅非期货; 期货由 preflight 按 trading_date 精确校验)
+        if minute_fill and asset_type != "futures":
             capset = request.app.state.capabilities
             from app.data_providers.capability_set import Cap
             if not capset.has(Cap.KLINE_MINUTE_BATCH):
@@ -849,9 +947,24 @@ async def strategy_stream(
                 snapshot=snapshot_ref,
                 entry_filters=extension_filters,
                 filter_data_version=filter_data_version,
+                rollover_adjust=rollover_adjust,
+                roll_timing=roll_timing,
+                position_sizing_mode=position_sizing_mode,
+                fixed_lots=int(fixed_lots),
+                margin_pct_per_trade=float(margin_pct_per_trade),
+                notional_pct_per_trade=float(notional_pct_per_trade),
+                max_margin_ratio=float(max_margin_ratio),
+                slippage_ticks=int(slippage_ticks),
+                fee_multiplier=float(fee_multiplier),
+                lock_margin_mode=lock_margin_mode,
+                warning_ratio=float(warning_ratio),
+                force_close_ratio=float(force_close_ratio),
+                force_close_policy=force_close_policy,
+                expiry_close_days_before=int(expiry_close_days_before),
             )
 
             def _run_backtest():
+                from app.backtest.worker import BacktestWorkerError
                 from app.services.heavy_job_limiter import (
                     HeavyJobCancelledError,
                     shared_heavy_job_limiter,
@@ -872,6 +985,8 @@ async def strategy_stream(
                     _finish_job(job, result=result)
                 except HeavyJobCancelledError:
                     _finish_job(job, error="回测已取消")
+                except BacktestWorkerError as e:
+                    _finish_job(job, error=str(e), missing_data=e.missing_data)
                 except Exception as e:
                     _finish_job(job, error=str(e))
 
@@ -887,14 +1002,25 @@ async def strategy_stream(
                 # 已完成: 推送最终结果/错误并退出
                 if job.done:
                     if job.error:
-                        yield f"event: error\ndata: {json.dumps({'message': job.error}, ensure_ascii=False)}\n\n"
+                        err_payload: dict[str, Any] = {"message": job.error}
+                        if job.missing_data:
+                            err_payload["missing_data"] = job.missing_data
+                        yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False, default=str)}\n\n"
                     elif job.result is not None:
                         r = job.result
                         error = r.get("error") if isinstance(r, dict) else getattr(r, "error", None)
                         if error == "cancelled":
                             yield f"event: error\ndata: {json.dumps({'message': '回测已取消'}, ensure_ascii=False)}\n\n"
                         elif error:
-                            yield f"event: error\ndata: {json.dumps({'message': error}, ensure_ascii=False)}\n\n"
+                            err_payload = {"message": error}
+                            missing = (
+                                r.get("missing_data")
+                                if isinstance(r, dict)
+                                else getattr(r, "missing_data", None)
+                            )
+                            if missing:
+                                err_payload["missing_data"] = missing
+                            yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False, default=str)}\n\n"
                         else:
                             payload = _stamp_daily_data(r, job.daily_data_revisions)
                             yield f"event: done\ndata: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
@@ -938,6 +1064,27 @@ async def strategy_cancel(request: Request):
         # 与 FastAPI/pydantic v2 查询参数 bool 解析口径一致 (真值别名集合),
         # 否则 stream/cancel 两端算出不同 job_key, 停止按钮失效
         return _get(key).lower() in ("1", "true", "on", "yes", "t", "y")
+    cancel_asset_type = _get("asset_type", "stock")
+    cancel_futures_kwargs = (
+        {
+            "rollover_adjust": _get("rollover_adjust") or None,
+            "roll_timing": _get("roll_timing", "roll_open"),
+            "position_sizing_mode": _get("position_sizing_mode", "margin_pct"),
+            "fixed_lots": int(_get("fixed_lots", "1")),
+            "margin_pct_per_trade": float(_get("margin_pct_per_trade", "0.2")),
+            "notional_pct_per_trade": float(_get("notional_pct_per_trade", "0.5")),
+            "max_margin_ratio": float(_get("max_margin_ratio", "0.8")),
+            "slippage_ticks": int(_get("slippage_ticks", "1")),
+            "fee_multiplier": float(_get("fee_multiplier", "1.0")),
+            "lock_margin_mode": _get("lock_margin_mode", "max_side"),
+            "warning_ratio": float(_get("warning_ratio", "0.8")),
+            "force_close_ratio": float(_get("force_close_ratio", "1.0")),
+            "force_close_policy": _get("force_close_policy", "auto_reduce"),
+            "expiry_close_days_before": int(_get("expiry_close_days_before", "0")),
+        }
+        if cancel_asset_type == "futures"
+        else None
+    )
     job_key = _make_job_key(
         _get("strategy_id"),
         _get("symbols") or None,
@@ -958,7 +1105,7 @@ async def strategy_cancel(request: Request):
         int(_get("holding_days", "5")),
         commission_pct=_get_opt_float("commission_pct"),
         stamp_tax_pct=_get_opt_float("stamp_tax_pct"),
-        asset_type=_get("asset_type", "stock"),
+        asset_type=cancel_asset_type,
         minute_fill=_get_opt_bool("minute_fill"),
         regime_filter=_get("regime_filter") or None,
         position_policy=_get("position_policy") or None,
@@ -969,6 +1116,7 @@ async def strategy_cancel(request: Request):
         entry_filters=_get("entry_filters") or None,
         filter_data_version=_get("filter_data_version") or None,
         request_id=_get("request_id") or None,
+        futures_kwargs=cancel_futures_kwargs,
     )
     # 持锁读任务表: 与 _cleanup_stale_jobs 的 pop、stream 的写入互斥
     with _jobs_lock:
@@ -1028,8 +1176,25 @@ def _make_opt_job_key(
 def _opt_backtest_kwargs(
     matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
     max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+    *,
+    asset_type: str = "stock",
+    minute_fill: bool = False,
+    rollover_adjust: str | None = None,
+    roll_timing: str = "roll_open",
+    position_sizing_mode: str = "margin_pct",
+    fixed_lots: int = 1,
+    margin_pct_per_trade: float = 0.20,
+    notional_pct_per_trade: float = 0.50,
+    max_margin_ratio: float = 0.80,
+    slippage_ticks: int = 1,
+    fee_multiplier: float = 1.0,
+    lock_margin_mode: str = "max_side",
+    warning_ratio: float = 0.80,
+    force_close_ratio: float = 1.00,
+    force_close_policy: str = "auto_reduce",
+    expiry_close_days_before: int = 0,
 ) -> dict:
-    return {
+    kw: dict[str, Any] = {
         "matching": matching,
         "fees_pct": fees_pct,
         "commission_pct": commission_pct,
@@ -1042,6 +1207,49 @@ def _opt_backtest_kwargs(
         "mode": mode,
         "holding_days": int(holding_days),
     }
+    if asset_type != "stock":
+        kw["asset_type"] = asset_type
+    if minute_fill:
+        kw["minute_fill"] = True
+    if asset_type == "futures":
+        kw.update(
+            {
+                "rollover_adjust": rollover_adjust,
+                "roll_timing": roll_timing,
+                "position_sizing_mode": position_sizing_mode,
+                "fixed_lots": int(fixed_lots),
+                "margin_pct_per_trade": float(margin_pct_per_trade),
+                "notional_pct_per_trade": float(notional_pct_per_trade),
+                "max_margin_ratio": float(max_margin_ratio),
+                "slippage_ticks": int(slippage_ticks),
+                "fee_multiplier": float(fee_multiplier),
+                "lock_margin_mode": lock_margin_mode,
+                "warning_ratio": float(warning_ratio),
+                "force_close_ratio": float(force_close_ratio),
+                "force_close_policy": force_close_policy,
+                "expiry_close_days_before": int(expiry_close_days_before),
+            }
+        )
+    return kw
+
+
+def _opt_bt_sig(bt_kwargs: dict) -> str:
+    sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
+    asset_type = bt_kwargs.get("asset_type", "stock")
+    if asset_type != "stock":
+        sig += f"|asset_type={asset_type}"
+    if bt_kwargs.get("minute_fill"):
+        sig += "|minute_fill=True"
+    if asset_type == "futures":
+        from app.backtest.futures_simulator import (
+            FUTURES_CONFIG_FIELDS,
+            futures_metadata_fingerprint,
+        )
+
+        f_part = {k: bt_kwargs.get(k) for k in FUTURES_CONFIG_FIELDS}
+        meta_fp = futures_metadata_fingerprint(settings.data_dir)
+        sig += "|futures=" + json.dumps(f_part, sort_keys=True, default=str) + f"|meta={meta_fp}"
+    return sig
 
 
 @router.get("/optimize-robust/preview")
@@ -1146,6 +1354,22 @@ async def optimize_robust_stream(
     position_sizing: str = "equal",
     mode: str = "position",
     holding_days: int = 5,
+    asset_type: str = "stock",
+    minute_fill: bool = False,
+    rollover_adjust: Literal["back_diff", "back_ratio", "raw"] | None = None,
+    roll_timing: Literal["roll_open", "roll_close"] = "roll_open",
+    position_sizing_mode: Literal["margin_pct", "fixed_lots", "notional_pct"] = "margin_pct",
+    fixed_lots: int = 1,
+    margin_pct_per_trade: float = 0.20,
+    notional_pct_per_trade: float = 0.50,
+    max_margin_ratio: float = 0.80,
+    slippage_ticks: int = 1,
+    fee_multiplier: float = 1.0,
+    lock_margin_mode: Literal["max_side", "both_sides"] = "max_side",
+    warning_ratio: float = 0.80,
+    force_close_ratio: float = 1.00,
+    force_close_policy: Literal["auto_reduce", "stop_on_liquidation"] = "auto_reduce",
+    expiry_close_days_before: int = 0,
 ):
     """SSE 流式稳健优化: 每组参数在 K 个互不重叠验证段上评估, 按稳健分排名。
 
@@ -1153,7 +1377,10 @@ async def optimize_robust_stream(
       - job / progress(robust_optimizer_progress) / done / error
     """
     from app.backtest.robust_optimizer import RobustOptimizeConfig
-    from app.backtest.worker import make_worker_task, run_worker_task
+    from app.backtest.worker import BacktestWorkerError, make_worker_task, run_worker_task
+
+    if asset_type == "futures" and mode == "full":
+        raise HTTPException(status_code=400, detail="期货回测仅支持保证金持仓模式 (mode='position')")
 
     try:
         end_date = date.fromisoformat(end) if end else cn_today()
@@ -1185,8 +1412,24 @@ async def optimize_robust_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        asset_type=asset_type,
+        minute_fill=minute_fill,
+        rollover_adjust=rollover_adjust,
+        roll_timing=roll_timing,
+        position_sizing_mode=position_sizing_mode,
+        fixed_lots=fixed_lots,
+        margin_pct_per_trade=margin_pct_per_trade,
+        notional_pct_per_trade=notional_pct_per_trade,
+        max_margin_ratio=max_margin_ratio,
+        slippage_ticks=slippage_ticks,
+        fee_multiplier=fee_multiplier,
+        lock_margin_mode=lock_margin_mode,
+        warning_ratio=warning_ratio,
+        force_close_ratio=force_close_ratio,
+        force_close_policy=force_close_policy,
+        expiry_close_days_before=expiry_close_days_before,
     )
-    bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
+    bt_sig = _opt_bt_sig(bt_kwargs)
     job_key = "robust:" + _make_opt_job_key(
         strategy_id, symbols, start, end, param_grid, objective, direction,
         bt_sig, params, overrides, matrix_cache_max_mb,
@@ -1263,6 +1506,8 @@ async def optimize_robust_stream(
                         _finish_job(job, result=result)
                     except HeavyJobCancelledError:
                         _finish_job(job, error="优化已取消")
+                    except BacktestWorkerError as e:
+                        _finish_job(job, error=str(e), missing_data=e.missing_data)
                     except Exception as e:
                         _finish_job(job, error=str(e))
 
@@ -1274,7 +1519,10 @@ async def optimize_robust_stream(
             while True:
                 if job.done:
                     if job.error:
-                        yield f"event: error\ndata: {json.dumps({'message': job.error}, ensure_ascii=False)}\n\n"
+                        err_payload: dict[str, Any] = {"message": job.error}
+                        if job.missing_data:
+                            err_payload["missing_data"] = job.missing_data
+                        yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False, default=str)}\n\n"
                     elif job.cancel_event.is_set():
                         yield f"event: error\ndata: {json.dumps({'message': '优化已取消'}, ensure_ascii=False)}\n\n"
                     elif job.result is not None:
@@ -1343,13 +1591,32 @@ async def walkforward_stream(
     position_sizing: str = "equal",
     mode: str = "position",
     holding_days: int = 5,
+    asset_type: str = "stock",
+    minute_fill: bool = False,
+    rollover_adjust: Literal["back_diff", "back_ratio", "raw"] | None = None,
+    roll_timing: Literal["roll_open", "roll_close"] = "roll_open",
+    position_sizing_mode: Literal["margin_pct", "fixed_lots", "notional_pct"] = "margin_pct",
+    fixed_lots: int = 1,
+    margin_pct_per_trade: float = 0.20,
+    notional_pct_per_trade: float = 0.50,
+    max_margin_ratio: float = 0.80,
+    slippage_ticks: int = 1,
+    fee_multiplier: float = 1.0,
+    lock_margin_mode: Literal["max_side", "both_sides"] = "max_side",
+    warning_ratio: float = 0.80,
+    force_close_ratio: float = 1.00,
+    force_close_policy: Literal["auto_reduce", "stop_on_liquidation"] = "auto_reduce",
+    expiry_close_days_before: int = 0,
 ):
     """SSE 流式 walk-forward: 每折训练区间网格优化 -> 测试区间 OOS 回测。
 
     事件: job {key} / progress {type:walkforward_progress,done,total,fold} / done {result} / error {message}
     """
     from app.backtest.walkforward import WalkForwardConfig
-    from app.backtest.worker import make_worker_task, run_worker_task
+    from app.backtest.worker import BacktestWorkerError, make_worker_task, run_worker_task
+
+    if asset_type == "futures" and mode == "full":
+        raise HTTPException(status_code=400, detail="期货回测仅支持保证金持仓模式 (mode='position')")
 
     direction = direction or None
 
@@ -1373,8 +1640,24 @@ async def walkforward_stream(
     bt_kwargs = _opt_backtest_kwargs(
         matching, fees_pct, commission_pct, stamp_tax_pct, slippage_bps,
         max_positions, max_exposure_pct, initial_capital, position_sizing, mode, holding_days,
+        asset_type=asset_type,
+        minute_fill=minute_fill,
+        rollover_adjust=rollover_adjust,
+        roll_timing=roll_timing,
+        position_sizing_mode=position_sizing_mode,
+        fixed_lots=fixed_lots,
+        margin_pct_per_trade=margin_pct_per_trade,
+        notional_pct_per_trade=notional_pct_per_trade,
+        max_margin_ratio=max_margin_ratio,
+        slippage_ticks=slippage_ticks,
+        fee_multiplier=fee_multiplier,
+        lock_margin_mode=lock_margin_mode,
+        warning_ratio=warning_ratio,
+        force_close_ratio=force_close_ratio,
+        force_close_policy=force_close_policy,
+        expiry_close_days_before=expiry_close_days_before,
     )
-    bt_sig = "|".join(f"{k}={bt_kwargs[k]}" for k in _OPT_BT_FIELDS)
+    bt_sig = _opt_bt_sig(bt_kwargs)
     windows = f"{train_days}/{test_days}/{step_days}"
     job_key = _make_wf_job_key(
         strategy_id,
@@ -1473,6 +1756,8 @@ async def walkforward_stream(
                         _finish_job(job, result=result)
                     except HeavyJobCancelledError:
                         _finish_job(job, error="walk-forward 已取消")
+                    except BacktestWorkerError as e:
+                        _finish_job(job, error=str(e), missing_data=e.missing_data)
                     except Exception as e:
                         _finish_job(job, error=str(e))
 
@@ -1484,7 +1769,10 @@ async def walkforward_stream(
             while True:
                 if job.done:
                     if job.error:
-                        yield f"event: error\ndata: {json.dumps({'message': job.error}, ensure_ascii=False)}\n\n"
+                        err_payload: dict[str, Any] = {"message": job.error}
+                        if job.missing_data:
+                            err_payload["missing_data"] = job.missing_data
+                        yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False, default=str)}\n\n"
                     elif job.cancel_event.is_set():
                         yield f"event: error\ndata: {json.dumps({'message': 'walk-forward 已取消'}, ensure_ascii=False)}\n\n"
                     elif job.result is not None:

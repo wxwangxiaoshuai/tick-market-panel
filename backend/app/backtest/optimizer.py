@@ -216,6 +216,7 @@ class StrategyOptimizer:
         *,
         rss_sampler: PhaseRssSampler | None = None,
         prepared_market_data=None,
+        prepared_futures=None,
     ) -> dict:
         from app.backtest.strategy import (
             BacktestResultPolicy,
@@ -232,6 +233,9 @@ class StrategyOptimizer:
             raise ValueError("matrix_cache_max_mb 必须为正整数")
 
         s = self.strategy_engine.get(cfg.strategy_id)  # 可能抛 ValueError
+        is_futures = cfg.backtest_kwargs.get("asset_type") == "futures"
+        if is_futures and cfg.backtest_kwargs.get("mode", "position") == "full":
+            raise ValueError("期货回测仅支持保证金持仓模式 (mode='position')")
         params_meta = s.meta.get("params", [])
         combos = expand_param_grid(params_meta, cfg.param_grid)
         n_total = len(combos)
@@ -266,7 +270,9 @@ class StrategyOptimizer:
                 return None
             # 单组异常必须隔离: 一组失败不能丢弃全部已完成结果。
             run_kwargs: dict = {"cancel_event": cancel_event, "result_policy": trial_policy}
-            if prepared is not None:
+            if prepared_futures is not None:
+                run_kwargs["prepared_futures"] = prepared_futures
+            elif prepared is not None:
                 run_kwargs["prepared"] = prepared
             elif prepared_panel is not None:
                 run_kwargs["prepared_panel"] = prepared_panel
@@ -288,13 +294,17 @@ class StrategyOptimizer:
             objective_started = time.perf_counter()
             sort_value = objective_value(res.stats, cfg.objective, direction)
             objective_ms = round((time.perf_counter() - objective_started) * 1000, 3)
-            return {
+            row_out = {
                 "params": combo,
                 "objective_raw": res.stats.get(cfg.objective),
                 "_sort": sort_value,
                 "stats": res.stats,
                 "objective_evaluation_ms": objective_ms,
             }
+            fm = getattr(res, "futures_metrics", None)
+            if fm is not None:
+                row_out["futures_metrics"] = fm
+            return row_out
 
         def _best_raw() -> float | None:
             if not results:
@@ -304,7 +314,18 @@ class StrategyOptimizer:
 
         try:
             cancelled_before_prepare = cancel_event is not None and cancel_event.is_set()
-            if (
+            if is_futures and not cancelled_before_prepare:
+                if prepared_futures is None:
+                    from app.backtest.futures_simulator import preflight_futures_backtest
+
+                    prepare_started = time.perf_counter()
+                    prepared_futures = preflight_futures_backtest(
+                        self.service.engine.repo,
+                        backtest_configs[0],
+                        s,
+                    )
+                    prepare_ms = round((time.perf_counter() - prepare_started) * 1000, 1)
+            elif (
                 getattr(s, "execution_backend", "polars_expr") == "matrix_native"
                 and not cancelled_before_prepare
             ):
@@ -400,7 +421,9 @@ class StrategyOptimizer:
                 if rss_sampler is not None:
                     rss_sampler.reset_phase()
                 final_run_kwargs: dict = {"cancel_event": cancel_event}
-                if prepared is not None:
+                if prepared_futures is not None:
+                    final_run_kwargs["prepared_futures"] = prepared_futures
+                elif prepared is not None:
                     final_run_kwargs["prepared"] = prepared
                 elif prepared_panel is not None:
                     final_run_kwargs["prepared_panel"] = prepared_panel

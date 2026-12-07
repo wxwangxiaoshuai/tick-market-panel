@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>期货多空保证金回测（F6）— Tick Stock Panel 原型</title>
+  <link rel="stylesheet" href="../../../_ui/base.css" />
+  <style>
+    .bt-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      border-bottom: 1px solid hsl(var(--border));
+      background: hsl(var(--surface));
+    }
+    .bt-header-left { display: flex; align-items: baseline; gap: 10px; }
+    .bt-header h1 { margin: 0; font-size: 15px; font-weight: 600; }
+    .bt-header .sub { font-size: 12px; color: hsl(var(--fg-secondary)); }
+    .bt-tabs {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
+      border: 1px solid hsl(var(--border));
+      background: hsl(var(--elevated));
+    }
+    .bt-tab {
+      border: none;
+      background: transparent;
+      color: hsl(var(--fg-secondary));
+      padding: 5px 12px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .bt-tab.active { background: hsl(var(--accent)); color: #fff; }
+    .bt-layout {
+      display: grid;
+      grid-template-columns: 310px minmax(0, 1fr);
+      gap: 14px;
+      padding: 14px 20px 84px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+    @media (max-width: 980px) {
+      .bt-layout { grid-template-columns: 1fr; }
+    }
+    .panel {
+      background: hsl(var(--surface));
+      border: 1px solid hsl(var(--border));
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: hsl(var(--fg-secondary));
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .field { margin-bottom: 10px; }
+    .field label {
+      display: block;
+      font-size: 11px;
+      color: hsl(var(--fg-secondary));
+      margin-bottom: 4px;
+    }
+    .field input, .field select {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid hsl(var(--border));
+      background: hsl(var(--base));
+      color: hsl(var(--fg-primary));
+      font-size: 12px;
+    }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .seg {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 2px;
+      border-radius: 6px;
+      border: 1px solid hsl(var(--border));
+      background: hsl(var(--base));
+    }
+    .seg button {
+      border: none;
+      background: transparent;
+      color: hsl(var(--fg-secondary));
+      padding: 4px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .seg button.active { background: hsl(var(--accent)); color: #fff; font-weight: 500; }
+    .divider { border: none; border-top: 1px solid hsl(var(--border)); margin: 12px 0; }
+    .btn-primary {
+      width: 100%;
+      padding: 8px 12px;
+      border: none;
+      border-radius: 7px;
+      background: hsl(var(--accent));
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-ghost {
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid hsl(var(--border));
+      background: hsl(var(--elevated));
+      color: hsl(var(--fg-primary));
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid hsl(var(--border));
+    }
+    .badge-accent { border-color: hsl(var(--accent) / 0.45); background: hsl(var(--accent) / 0.12); color: hsl(var(--accent)); }
+    .badge-bull { border-color: hsl(var(--bull) / 0.45); background: hsl(var(--bull) / 0.12); color: hsl(var(--bull)); }
+    .badge-bear { border-color: hsl(var(--bear) / 0.45); background: hsl(var(--bear) / 0.12); color: hsl(var(--bear)); }
+    .badge-warn { border-color: hsl(var(--warning) / 0.45); background: hsl(var(--warning) / 0.12); color: hsl(var(--warning)); }
+    .badge-danger { border-color: hsl(var(--danger) / 0.45); background: hsl(var(--danger) / 0.12); color: hsl(var(--danger)); }
+    .alert-bar {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      margin-bottom: 12px;
+      border: 1px solid;
+    }
+    .alert-warn { border-color: hsl(var(--warning) / 0.45); background: hsl(var(--warning) / 0.1); color: hsl(var(--warning)); }
+    .alert-danger { border-color: hsl(var(--danger) / 0.45); background: hsl(var(--danger) / 0.1); color: hsl(var(--danger)); }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 720px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi {
+      background: hsl(var(--elevated));
+      border: 1px solid hsl(var(--border));
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi .k-label { font-size: 11px; color: hsl(var(--fg-secondary)); }
+    .kpi .k-val { font-size: 16px; font-weight: 600; margin-top: 2px; }
+    .kpi .k-sub { font-size: 11px; color: hsl(var(--fg-muted)); margin-top: 2px; }
+    .bull { color: hsl(var(--bull)); }
+    .bear { color: hsl(var(--bear)); }
+    .warn { color: hsl(var(--warning)); }
+    .chart-box {
+      border: 1px solid hsl(var(--border));
+      border-radius: 8px;
+      background: hsl(var(--base));
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .chart-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 12px;
+      color: hsl(var(--fg-secondary));
+    }
+    table.tbl {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    table.tbl th, table.tbl td {
+      padding: 7px 8px;
+      text-align: left;
+      border-bottom: 1px solid hsl(var(--border));
+      white-space: nowrap;
+    }
+    table.tbl th { color: hsl(var(--fg-secondary)); font-weight: 500; font-size: 11px; }
+    .tbl-wrap { overflow-x: auto; }
+    .hint { font-size: 11px; color: hsl(var(--fg-muted)); margin-top: 3px; }
+    .hidden { display: none !important; }
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header class="bt-header">
+    <div class="bt-header-left">
+      <h1>回测</h1>
+      <span class="sub" id="header-sub">现有策略评估与候选沉淀</span>
+    </div>
+    <nav class="bt-tabs" aria-label="回测视图">
+      <button class="bt-tab active" id="tab-strategy" type="button">策略</button>
+      <button class="bt-tab" id="tab-robust" type="button">验证</button>
+    </nav>
+  </header>
+
+  <!-- 视图 1：策略回测 -->
+  <div class="bt-layout" id="view-strategy">
+    <aside class="panel" aria-label="期货回测参数">
+      <div class="panel-title">
+        <span>回测配置</span>
+        <span class="badge badge-accent">期货多空保证金引擎</span>
+      </div>
+
+      <div class="field">
+        <label>资产市场</label>
+        <div class="seg" role="group" aria-label="资产市场">
+          <button type="button">A 股</button>
+          <button type="button">ETF</button>
+          <button type="button" class="active">期货</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="f-strategy">期货策略</label>
+        <select id="f-strategy">
+          <option selected>双均线多空趋势（futures_ma_trend）</option>
+          <option>海龟通道突破（futures_turtle_ls）</option>
+          <option>夜盘分时突破（futures_intraday_1m · 分钟）</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="f-symbols">标的池（主连 888 或具体交割合约）</label>
+        <input id="f-symbols" class="mono" value="RB888.SHFE, AU888.SHFE, IF888.CFFEX" />
+        <div class="hint">主连按复权序列出信号、按底层真实合约 raw 价撮合并自动移仓。</div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-start">开始日期</label>
+          <input id="f-start" class="mono" value="2025-01-02" />
+        </div>
+        <div class="field">
+          <label for="f-end">结束日期</label>
+          <input id="f-end" class="mono" value="2026-06-30" />
+        </div>
+      </div>
+
+      <hr class="divider" />
+      <div class="panel-title"><span>期货撮合与资金风控</span></div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-adj">主连信号复权</label>
+          <select id="f-adj">
+            <option selected>价差复权（back_diff）</option>
+            <option>比率复权（back_ratio）</option>
+            <option>不复权（raw）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-fill">信号成交时点</label>
+          <select id="f-fill">
+            <option selected>次日开盘价（open_t+1）</option>
+            <option>当日收盘价（close_t）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-roll">换月移仓时点</label>
+          <select id="f-roll">
+            <option selected>换月日开盘（roll_open）</option>
+            <option>换月日收盘（roll_close）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-sizing">仓位分配范式</label>
+          <select id="f-sizing">
+            <option selected>保证金占比（margin_pct）</option>
+            <option>固定手数（fixed_lots）</option>
+            <option>名义价值占比（notional_pct）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-cap">初始资金（元）</label>
+          <input id="f-cap" class="mono" value="1000000" />
+        </div>
+        <div class="field">
+          <label for="f-pct">单标的保证金占比</label>
+          <input id="f-pct" class="mono" value="20%" />
+        </div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-slip">滑点跳数（tick）</label>
+          <input id="f-slip" class="mono" value="1" />
+        </div>
+        <div class="field">
+          <label for="f-feemul">费率倍数</label>
+          <input id="f-feemul" class="mono" value="1.0" />
+        </div>
+      </div>
+
+      <div class="row2">
+        <div class="field">
+          <label for="f-lock">锁仓保证金</label>
+          <select id="f-lock">
+            <option selected>单边大边（max_side）</option>
+            <option>双边全额（both_sides）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-liq">强平策略</label>
+          <select id="f-liq">
+            <option selected>自动减仓继续（复用 F5）</option>
+            <option>爆仓全平终止</option>
+          </select>
+        </div>
+      </div>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="f-min" />
+        <span>启用期货分钟级回测（需全窗口分钟K覆盖）</span>
+      </label>
+
+      <button type="button" class="btn-primary">开始回测</button>
+    </aside>
+
+    <!-- 右侧结果主区 -->
+    <main>
+      <!-- 状态 A/B：成功报告与告警态 -->
+      <section id="report-ok">
+        <div id="banner-fallback" class="alert-bar alert-warn hidden">
+          本次回测有 <strong class="mono">3</strong> 个交易日缺失合约结算价，已按当日收盘价降级执行逐日盯市。
+        </div>
+        <div id="banner-liq" class="alert-bar alert-danger hidden">
+          回测期间触发 <strong class="mono">2</strong> 次风险度强平（自动减仓继续），请核查杠杆与保证金设置。
+        </div>
+
+        <div class="panel" style="margin-bottom: 12px;">
+          <div class="panel-title">
+            <span>综合绩效与期货专属指标</span>
+            <span class="mono" style="font-size:11px;">逐日盯市口径 · 真实交割合约 raw 撮合</span>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="k-label">累计收益率</div>
+              <div class="k-val mono bull">+34.82%</div>
+              <div class="k-sub mono">年化 +22.4% · 夏普 1.64</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">最大回撤</div>
+              <div class="k-val mono bear">-11.35%</div>
+              <div class="k-sub mono">卡玛 1.97 · 胜率 48.6%</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">最高风险度</div>
+              <div class="k-val mono" id="kpi-risk">64.2%</div>
+              <div class="k-sub mono" id="kpi-risk-sub">均值 38.5% · 强平 0 次</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">结算价降级天数</div>
+              <div class="k-val mono" id="kpi-fallback">0 天</div>
+              <div class="k-sub mono">涨跌停拒单 1 次</div>
+            </div>
+          </div>
+
+          <div class="kpi-grid" style="margin-bottom: 0;">
+            <div class="kpi">
+              <div class="k-label">多头分项盈亏</div>
+              <div class="k-val mono bull">+246,800</div>
+              <div class="k-sub mono">38 笔 · 胜率 52.6%</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">空头分项盈亏</div>
+              <div class="k-val mono bull">+101,400</div>
+              <div class="k-sub mono">32 笔 · 胜率 43.8%</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">移仓次数与成本</div>
+              <div class="k-val mono">9 次</div>
+              <div class="k-sub mono">双边费+滑点 -6,420 元</div>
+            </div>
+            <div class="kpi">
+              <div class="k-label">平今手续费占比</div>
+              <div class="k-val mono">18.4%</div>
+              <div class="k-sub mono">平今 2,840 / 总费 15,430</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-box">
+          <div class="chart-head">
+            <span>动态权益曲线（蓝）与账户风险度副轴（橙）</span>
+            <span class="mono">标注：● 换月移仓 · ▲ 风险度强平</span>
+          </div>
+          <svg viewBox="0 0 760 170" width="100%" height="170" role="img" aria-label="动态权益与风险度曲线">
+            <line x1="0" y1="140" x2="760" y2="140" stroke="hsl(var(--border))" stroke-dasharray="3 3" />
+            <line x1="0" y1="85" x2="760" y2="85" stroke="hsl(var(--border))" stroke-dasharray="3 3" />
+            <line x1="0" y1="30" x2="760" y2="30" stroke="hsl(var(--border))" stroke-dasharray="3 3" />
+            <polyline fill="none" stroke="hsl(var(--accent))" stroke-width="2"
+              points="10,132 70,126 130,114 190,122 250,96 310,88 370,101 430,78 490,64 550,70 610,48 680,36 745,28" />
+            <polyline fill="none" stroke="hsl(var(--warning))" stroke-width="1.5" stroke-dasharray="4 2"
+              points="10,145 70,138 130,125 190,118 250,110 310,92 370,74 430,112 490,104 550,98 610,108 680,116 745,120" />
+            <circle cx="250" cy="96" r="4" fill="hsl(var(--accent))" />
+            <circle cx="490" cy="64" r="4" fill="hsl(var(--accent))" />
+            <circle cx="680" cy="36" r="4" fill="hsl(var(--accent))" />
+          </svg>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>期货成交与平仓明细</span>
+            <span class="mono" style="font-size:11px;">单位：手 · 价格：真实合约 raw 价</span>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th>交易日</th>
+                  <th>交割合约（信号源）</th>
+                  <th>方向</th>
+                  <th>动作 / 原因</th>
+                  <th>手数</th>
+                  <th>成交价</th>
+                  <th>手续费 / 滑点</th>
+                  <th>逐笔盈亏</th>
+                </tr>
+              </thead>
+              <tbody class="mono">
+                <tr>
+                  <td>2026-04-15</td>
+                  <td>RB2605.SHFE <span style="color:hsl(var(--fg-muted))">(RB888)</span></td>
+                  <td><span class="badge badge-bull">多</span></td>
+                  <td>平昨 · 换月移仓</td>
+                  <td>6</td>
+                  <td>3,428.0</td>
+                  <td>-186.0 / -60.0</td>
+                  <td class="bull">+14,280.0</td>
+                </tr>
+                <tr>
+                  <td>2026-04-15</td>
+                  <td>RB2610.SHFE <span style="color:hsl(var(--fg-muted))">(RB888)</span></td>
+                  <td><span class="badge badge-bull">多</span></td>
+                  <td>开仓 · 换月移仓</td>
+                  <td>6</td>
+                  <td>3,465.0</td>
+                  <td>-188.0 / -60.0</td>
+                  <td>—</td>
+                </tr>
+                <tr>
+                  <td>2026-04-22</td>
+                  <td>IF2606.CFFEX <span style="color:hsl(var(--fg-muted))">(IF888)</span></td>
+                  <td><span class="badge badge-bear">空</span></td>
+                  <td>平今 · 信号平仓</td>
+                  <td>1</td>
+                  <td>3,892.4</td>
+                  <td>-268.5 / -60.0</td>
+                  <td class="bull">+6,120.0</td>
+                </tr>
+                <tr id="row-liq" class="hidden">
+                  <td>2026-05-08</td>
+                  <td>AU2606.SHFE <span style="color:hsl(var(--fg-muted))">(AU888)</span></td>
+                  <td><span class="badge badge-bull">多</span></td>
+                  <td><span class="badge badge-danger">平昨 · 风险度强平</span></td>
+                  <td>2</td>
+                  <td>548.20</td>
+                  <td>-40.0 / -40.0</td>
+                  <td class="bear">-28,600.0</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 状态 C：缺失数据拒跑诊断面板 -->
+      <section id="report-missing" class="panel hidden">
+        <div class="alert-bar alert-danger">
+          <strong>回测中止：缺少必要的期货历史数据</strong>
+          <div style="margin-top:4px;color:hsl(var(--fg-primary));">
+            为防止复权价差或跳空失真，期货回测不降级使用主连价格撮合。请补齐以下数据后重试：
+          </div>
+        </div>
+
+        <div class="panel-title"><span>缺失数据诊断清单（fail-closed）</span></div>
+        <div class="tbl-wrap" style="margin-bottom: 14px;">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>缺失类型</th>
+                <th>合约代码</th>
+                <th>缺失天数</th>
+                <th>缺失日期区间</th>
+              </tr>
+            </thead>
+            <tbody class="mono">
+              <tr>
+                <td><span class="badge badge-danger">缺换月表</span></td>
+                <td>IF888.CFFEX</td>
+                <td>—</td>
+                <td>未找到 futures_rollover 换月记录</td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-warn">缺底层 raw 日K</span></td>
+                <td>RB2605.SHFE</td>
+                <td>7 个交易日</td>
+                <td>2026-03-02 ~ 2026-03-10</td>
+              </tr>
+              <tr>
+                <td><span class="badge badge-warn">缺分钟K分区</span></td>
+                <td>RB2610.SHFE</td>
+                <td>2 个交易日</td>
+                <td>2026-05-18, 2026-05-19（按 trading_date）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn-primary" style="width:auto;">前往离线导入</button>
+          <button type="button" class="btn-ghost">检查数据源设置</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 视图 2：验证页（稳健优化与 WFO 期货态） -->
+  <div class="bt-layout hidden" id="view-robust">
+    <aside class="panel" aria-label="期货稳健优化与 WFO 配置">
+      <div class="panel-title">
+        <span>验证配置</span>
+        <span class="badge badge-accent">期货多空</span>
+      </div>
+      <div class="field">
+        <label>验证方式</label>
+        <div class="seg" style="grid-template-columns:1fr 1fr;">
+          <button type="button" class="active">稳健优化</button>
+          <button type="button">滚动样本外 WFO</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>期货策略</label>
+        <select><option selected>双均线多空趋势（futures_ma_trend）</option></select>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>快线周期网格</label>
+          <input class="mono" value="5, 10, 15, 20" />
+        </div>
+        <div class="field">
+          <label>慢线周期网格</label>
+          <input class="mono" value="30, 40, 60" />
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label>换月时点</label>
+          <select><option selected>换月日开盘</option><option>换月日收盘</option></select>
+        </div>
+        <div class="field">
+          <label>强平策略</label>
+          <select><option selected>自动减仓继续</option><option>爆仓全平终止</option></select>
+        </div>
+      </div>
+      <button type="button" class="btn-primary">开始稳健优化</button>
+    </aside>
+
+    <main class="panel">
+      <div class="panel-title">
+        <span>期货参数稳健性评估结果（共 12 组 · 4 段交叉验证）</span>
+        <div>
+          <span class="badge badge-bear">各段冠军一致</span>
+          <span class="badge badge-accent">参数高原</span>
+        </div>
+      </div>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th>参数组合</th>
+              <th>索提诺</th>
+              <th>年化收益</th>
+              <th>最大回撤</th>
+              <th>最高风险度</th>
+              <th>移仓成本</th>
+              <th>强平次数</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody class="mono">
+            <tr>
+              <td>fast=10, slow=40</td>
+              <td class="bull">2.18</td>
+              <td class="bull">+24.6%</td>
+              <td class="bear">-10.2%</td>
+              <td>58.4%</td>
+              <td>-6,120</td>
+              <td>0</td>
+              <td><button type="button" class="btn-ghost" style="padding:3px 8px;font-size:11px;">应用参数</button></td>
+            </tr>
+            <tr>
+              <td>fast=15, slow=40</td>
+              <td class="bull">2.04</td>
+              <td class="bull">+22.1%</td>
+              <td class="bear">-11.0%</td>
+              <td>61.2%</td>
+              <td>-5,840</td>
+              <td>0</td>
+              <td><button type="button" class="btn-ghost" style="padding:3px 8px;font-size:11px;">应用参数</button></td>
+            </tr>
+            <tr>
+              <td>fast=5, slow=30</td>
+              <td>1.12</td>
+              <td class="bull">+18.4%</td>
+              <td class="bear">-21.8%</td>
+              <td class="warn">96.5%</td>
+              <td>-9,430</td>
+              <td class="bull">2</td>
+              <td><button type="button" class="btn-ghost" style="padding:3px 8px;font-size:11px;">应用参数</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <!-- 原型状态切换栏 -->
+  <div class="proto-bar" role="region" aria-label="原型状态切换">
+    <span class="proto-bar-tag">静态原型</span>
+    <button class="proto-btn active" data-state="default" type="button">默认成功态</button>
+    <button class="proto-btn" data-state="alerts" type="button">降级与强平告警态</button>
+    <button class="proto-btn" data-state="missing" type="button">缺失数据拒跑态</button>
+    <button class="proto-btn" data-state="robust" type="button">验证页（优化/WFO）</button>
+    <button class="proto-btn" id="toggle-theme" type="button">切换亮/暗色</button>
+  </div>
+
+  <script>
+    const buttons = document.querySelectorAll('.proto-btn[data-state]');
+    const viewStrategy = document.getElementById('view-strategy');
+    const viewRobust = document.getElementById('view-robust');
+    const reportOk = document.getElementById('report-ok');
+    const reportMissing = document.getElementById('report-missing');
+    const bannerFallback = document.getElementById('banner-fallback');
+    const bannerLiq = document.getElementById('banner-liq');
+    const rowLiq = document.getElementById('row-liq');
+    const kpiRisk = document.getElementById('kpi-risk');
+    const kpiRiskSub = document.getElementById('kpi-risk-sub');
+    const kpiFallback = document.getElementById('kpi-fallback');
+    const tabStrategy = document.getElementById('tab-strategy');
+    const tabRobust = document.getElementById('tab-robust');
+    const headerSub = document.getElementById('header-sub');
+
+    function setState(state) {
+      buttons.forEach(b => b.classList.toggle('active', b.dataset.state === state));
+      const isRobust = state === 'robust';
+      viewStrategy.classList.toggle('hidden', isRobust);
+      viewRobust.classList.toggle('hidden', !isRobust);
+      tabStrategy.classList.toggle('active', !isRobust);
+      tabRobust.classList.toggle('active', isRobust);
+      headerSub.textContent = isRobust ? '稳健参数筛选与滚动样本外检验' : '现有策略评估与候选沉淀';
+
+      if (!isRobust) {
+        const isMissing = state === 'missing';
+        const isAlerts = state === 'alerts';
+        reportOk.classList.toggle('hidden', isMissing);
+        reportMissing.classList.toggle('hidden', !isMissing);
+        bannerFallback.classList.toggle('hidden', !isAlerts);
+        bannerLiq.classList.toggle('hidden', !isAlerts);
+        rowLiq.classList.toggle('hidden', !isAlerts);
+        kpiRisk.textContent = isAlerts ? '104.8%' : '64.2%';
+        kpiRisk.className = isAlerts ? 'k-val mono bull' : 'k-val mono';
+        kpiRiskSub.textContent = isAlerts ? '均值 52.1% · 强平 2 次' : '均值 38.5% · 强平 0 次';
+        kpiFallback.textContent = isAlerts ? '3 天' : '0 天';
+        kpiFallback.className = isAlerts ? 'k-val mono warn' : 'k-val mono';
+      }
+    }
+
+    buttons.forEach(b => b.addEventListener('click', () => setState(b.dataset.state)));
+    tabStrategy.addEventListener('click', () => setState('default'));
+    tabRobust.addEventListener('click', () => setState('robust'));
+    document.getElementById('toggle-theme').addEventListener('click', () => {
+      document.documentElement.classList.toggle('dark');
+    });
+  </script>
+</body>
+</html>

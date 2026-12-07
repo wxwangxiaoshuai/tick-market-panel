@@ -247,6 +247,9 @@ class RobustOptimizeService:
             raise ValueError("matrix_cache_max_mb 必须为正整数")
 
         s = self.strategy_engine.get(cfg.strategy_id)  # 可能抛 ValueError
+        is_futures = cfg.backtest_kwargs.get("asset_type") == "futures"
+        if is_futures and cfg.backtest_kwargs.get("mode", "position") == "full":
+            raise ValueError("期货回测仅支持保证金持仓模式 (mode='position')")
         params_meta = s.meta.get("params", [])
         combos = expand_param_grid(params_meta, cfg.param_grid)
         if not combos:
@@ -260,7 +263,31 @@ class RobustOptimizeService:
         # 超集矩阵; 各验证段经 market_data_override 取只读时间视图, 不重复扫盘编矩阵。
         # prepare_matrix_optimization 要求全部 trial 同区间 —— 不能直接喂各段 config。
         prepared = None
-        if getattr(s, "execution_backend", "polars_expr") == "matrix_native":
+        prepared_futures = None
+        if is_futures:
+            from app.backtest.futures_simulator import preflight_futures_backtest
+
+            prepare_started = time.perf_counter()
+            full_fut_cfg = StrategyBacktestConfig(
+                strategy_id=cfg.strategy_id,
+                symbols=cfg.symbols,
+                start=cfg.start,
+                end=cfg.end,
+                params={**cfg.base_params, **combos[0]},
+                overrides=cfg.overrides,
+                **cfg.backtest_kwargs,
+            )
+            prepared_futures = preflight_futures_backtest(
+                self.service.engine.repo, full_fut_cfg, s
+            )
+            if progress_cb is not None:
+                progress_cb({
+                    "type": "robust_optimizer_prepare",
+                    "done": 0,
+                    "total": n_total,
+                    "prepare_ms": round((time.perf_counter() - prepare_started) * 1000, 1),
+                })
+        elif getattr(s, "execution_backend", "polars_expr") == "matrix_native":
             prepare_started = time.perf_counter()
             full_span_configs = [
                 StrategyBacktestConfig(
@@ -321,6 +348,7 @@ class RobustOptimizeService:
                 break
             oos_values: list[float | None] = []
             seg_stats: list[dict] = []
+            seg_futures_metrics: list[dict] = []
             trades_total = 0
             error: str | None = None
             for wi, (ws, we) in enumerate(windows):
@@ -335,8 +363,10 @@ class RobustOptimizeService:
                 )
                 # 单段异常隔离: 一段失败不拖垮整组, 该组记 error 参与展示但不得冠军
                 try:
-                    kwargs = {"result_policy": trial_policy}
-                    if seg_views is not None:
+                    kwargs: dict = {"result_policy": trial_policy}
+                    if prepared_futures is not None:
+                        kwargs["prepared_futures"] = prepared_futures
+                    elif seg_views is not None:
                         kwargs["prepared"] = seg_views[wi]
                     res = self.service.run(bt_cfg, cancel_event=cancel_event, **kwargs)
                 except Exception as e:  # noqa: BLE001
@@ -351,6 +381,9 @@ class RobustOptimizeService:
                     None if raw is None else objective_value(res.stats, cfg.objective, direction)
                 )
                 trades_total += int(res.stats.get("n_trades") or 0)
+                fm = getattr(res, "futures_metrics", None)
+                if fm is not None:
+                    seg_futures_metrics.append(fm)
                 seg_stats.append({
                     "start": ws.isoformat(),
                     "end": we.isoformat(),
@@ -361,6 +394,27 @@ class RobustOptimizeService:
                     "max_drawdown": res.stats.get("max_drawdown"),
                 })
 
+            agg_futures_metrics = None
+            if seg_futures_metrics:
+                total_comm = sum(float(m.get("total_commission") or 0.0) for m in seg_futures_metrics)
+                total_ct_fee = sum(float(m.get("close_today_fee") or 0.0) for m in seg_futures_metrics)
+                agg_futures_metrics = {
+                    "max_risk_ratio": round(
+                        max(float(m.get("max_risk_ratio") or 0.0) for m in seg_futures_metrics), 6
+                    ),
+                    "rollover_cost": round(
+                        sum(float(m.get("rollover_cost") or 0.0) for m in seg_futures_metrics), 2
+                    ),
+                    "rollover_count": sum(int(m.get("rollover_count") or 0) for m in seg_futures_metrics),
+                    "forced_liquidation_count": sum(
+                        int(m.get("forced_liquidation_count") or 0) for m in seg_futures_metrics
+                    ),
+                    "close_today_fee_ratio": (
+                        round(total_ct_fee / total_comm, 4) if total_comm > 0 else 0.0
+                    ),
+                    "liquidated": any(bool(m.get("liquidated")) for m in seg_futures_metrics),
+                }
+
             if error is not None:
                 rows.append({
                     "params": combo, "error": error,
@@ -370,7 +424,7 @@ class RobustOptimizeService:
             else:
                 sc = robust_score(oos_values)
                 qualified = guards.trades_ok({"n_trades": trades_total}, cfg.min_trades_total)
-                rows.append({
+                row_item = {
                     "params": combo,
                     "oos_values": oos_values,
                     "segments": seg_stats,
@@ -380,7 +434,10 @@ class RobustOptimizeService:
                         f"K 段合计交易数 {trades_total} < {cfg.min_trades_total}"
                     ),
                     **sc,
-                })
+                }
+                if agg_futures_metrics is not None:
+                    row_item["futures_metrics"] = agg_futures_metrics
+                rows.append(row_item)
                 if qualified and (best_score is None or sc["score"] > best_score):
                     best_score = sc["score"]
 
@@ -435,7 +492,9 @@ class RobustOptimizeService:
             )
             try:
                 kwargs = {"result_policy": trial_policy}
-                if prepared is not None:
+                if prepared_futures is not None:
+                    kwargs["prepared_futures"] = prepared_futures
+                elif prepared is not None:
                     kwargs["prepared"] = prepared
                 res = self.service.run(full_cfg, cancel_event=cancel_event, **kwargs)
             except Exception as e:  # noqa: BLE001

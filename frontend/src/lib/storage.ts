@@ -168,7 +168,7 @@ export const storage = {
   strategyBacktestLast: kv<{
     selectedStrategy: string | null
     symbols: string
-    assetType?: 'stock' | 'etf'
+    assetType?: 'stock' | 'etf' | 'futures'
     priceBasis?: BacktestPriceBasis
     start: string
     end: string
